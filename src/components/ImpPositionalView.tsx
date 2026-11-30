@@ -265,8 +265,13 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
       if (
         pp &&
         pp.tier !== 'WAIT' &&
+        pp.sevenConditionScore === 7 &&
         pp.optionAbovePivotR1 &&
-        pp.pivotBreakoutZone !== 'INSIDE'
+        pp.totalScore >= 70 &&
+        (pp.pivotBreakoutZone === 'ABOVE_R2' ||
+          pp.pivotBreakoutZone === 'ABOVE_R3' ||
+          pp.pivotBreakoutZone === 'BELOW_S2' ||
+          pp.pivotBreakoutZone === 'BELOW_S3')
       ) {
         c.OPT_ABOVE_R1++;
       }
@@ -392,7 +397,18 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
       const pp = s.positionalPriority;
       if (!pp) return false;
       if (tierFilter === 'STICKY_70') {
-        if (pp.tier === 'WAIT' || !pp.optionAbovePivotR1 || pp.pivotBreakoutZone === 'INSIDE') {
+        const cashR2S2 =
+          pp.pivotBreakoutZone === 'ABOVE_R2' ||
+          pp.pivotBreakoutZone === 'ABOVE_R3' ||
+          pp.pivotBreakoutZone === 'BELOW_S2' ||
+          pp.pivotBreakoutZone === 'BELOW_S3';
+        if (
+          pp.tier === 'WAIT' ||
+          pp.sevenConditionScore < 7 ||
+          !pp.optionAbovePivotR1 ||
+          !cashR2S2 ||
+          pp.totalScore < 70
+        ) {
           return false;
         }
       } else if (tierFilter !== 'ALL' && pp.tier !== tierFilter) {
@@ -592,8 +608,8 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
               },
               {
                 id: 'STICKY_70' as const,
-                label: 'CE>R1 · PE<S1',
-                range: 'Cash + Opt > R1',
+                label: '7/7 FULL ALIGN',
+                range: 'R2/S2 · Opt>R1 · ≥70',
                 count: tierCounts.OPT_ABOVE_R1,
                 tone: 'text-emerald-300',
                 activeBorder: 'border-emerald-400/80 bg-emerald-950/30',
@@ -601,7 +617,7 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
               {
                 id: 'STRENGTHENING' as const,
                 label: 'STRENGTHENING',
-                range: 'CE>R1·PE<S1·Opt>R1',
+                range: 'Top 15 Runners-Up',
                 count: tierCounts.STRENGTHENING,
                 tone: 'text-emerald-400',
                 activeBorder: 'border-emerald-500/70 bg-emerald-950/30',

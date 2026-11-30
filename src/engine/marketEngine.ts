@@ -4070,7 +4070,12 @@ export class FnoMarketEngine {
       } else if (isStickyKeptHighPriority) {
         tier = 'HIGH_PRIORITY';
         tierLabel = 'HIGH PRIORITY';
-      } else if (cashAboveR1OrBelowS1 && optionAbovePivotR1 && totalScore >= 60) {
+      } else if (
+        cashAboveR1OrBelowS1 &&
+        optionAbovePivotR1 &&
+        sevenConditionScore >= 6 &&
+        totalScore >= 70
+      ) {
         tier = 'STRENGTHENING';
         tierLabel = 'STRENGTHENING';
       } else if (totalScore >= 50) {
@@ -4419,10 +4424,12 @@ export class FnoMarketEngine {
       return b.activityScore - a.activityScore;
     });
 
-    // Cap HIGH_PRIORITY to Top 12 highest-conviction setups so broad index rally days
-    // never flood IMP Positional with 50-65+ noisy stocks; excess candidates move to STRENGTHENING.
+    // Cap HIGH_PRIORITY to Top 12 highest-conviction setups and STRENGTHENING to Top 15
+    // runners-up so broad index rally days never flood IMP Positional with 60-120 noisy stocks.
     const MAX_HIGH_PRIORITY = 12;
+    const MAX_STRENGTHENING = 15;
     let hpAssigned = 0;
+    let strAssigned = 0;
 
     ranked.forEach((row, idx) => {
       const pp = row.positionalPriority!;
@@ -4435,6 +4442,13 @@ export class FnoMarketEngine {
           pp.tier = 'STRENGTHENING';
           pp.tierLabel = 'STRENGTHENING';
           pp.stickyHighPriority = false;
+        }
+      }
+      if (isActive && pp.tier === 'STRENGTHENING') {
+        strAssigned += 1;
+        if (strAssigned > MAX_STRENGTHENING) {
+          pp.tier = 'WATCH';
+          pp.tierLabel = 'WATCH';
         }
       }
       pp.isTopTwo = isActive && rank <= 2 && pp.optionAbovePivotR1 && pp.totalScore >= 60;
