@@ -51,11 +51,19 @@ import { exportAlertsCsv, exportGapboardCsv } from './utils/exportCsv.js';
 import {
   describeStrictAlertWindow,
   formatWindowNameForSpeech,
+  getClearEnglishVoices,
+  getSelectedVoiceName,
+  getSpeechRate,
+  setSelectedVoiceName,
+  setSpeechRate,
+  setVoiceErrorListener,
   speakAlertCallout,
   speakCandleStreakAlert,
   speakPositionalPriorityAlert,
   speakRawMessage,
   stopVoiceAlerts,
+  subscribeVoicesChanged,
+  unlockVoiceEngine,
   type VoiceAlertScope,
 } from './utils/sound.js';
 
@@ -227,6 +235,11 @@ export default function App() {
   });
   const [liveCandleAlert, setLiveCandleAlert] = useState<CandleAlertEvent | null>(null);
   const [recentCandleAlerts, setRecentCandleAlerts] = useState<CandleAlertEvent[]>([]);
+  const [availableVoices, setAvailableVoices] = useState<
+    Array<{ name: string; lang: string; local: boolean }>
+  >(() => getClearEnglishVoices());
+  const [voiceName, setVoiceName] = useState<string>(() => getSelectedVoiceName());
+  const [voiceRate, setVoiceRate] = useState<number>(() => getSpeechRate());
 
   const prevAlertTopIdRef = useRef<string | null>(null);
   const prevWallWindowsRef = useRef<Map<string, W1W4WindowId> | null>(null);
@@ -244,6 +257,24 @@ export default function App() {
       stopVoiceAlerts();
     }
   }, [soundEnabled]);
+
+  // Automatically unlock browser AudioContext & SpeechSynthesis on first user interaction
+  useEffect(() => {
+    const onFirstGesture = () => {
+      unlockVoiceEngine();
+      setAvailableVoices(getClearEnglishVoices());
+    };
+    window.addEventListener('pointerdown', onFirstGesture, { passive: true });
+    window.addEventListener('keydown', onFirstGesture, { passive: true });
+    const unsubVoices = subscribeVoicesChanged(() => {
+      setAvailableVoices(getClearEnglishVoices());
+    });
+    return () => {
+      window.removeEventListener('pointerdown', onFirstGesture);
+      window.removeEventListener('keydown', onFirstGesture);
+      unsubVoices();
+    };
+  }, []);
 
   useEffect(() => {
     voiceScopeRef.current = voiceScope;
@@ -291,6 +322,13 @@ export default function App() {
       setToastMsg((cur) => (cur === msg ? null : cur));
     }, 4000);
   }, []);
+
+  useEffect(() => {
+    setVoiceErrorListener((reason) => {
+      showToast(reason);
+    });
+    return () => setVoiceErrorListener(null);
+  }, [showToast]);
 
   // Exact same W1-W4 allocation as w1w4Recorder so spoken window callouts match W1-W4 tabs 100%
   const computeLiveW1W4Map = useCallback((stocks: StockAnalyticsRow[]) => {
@@ -445,33 +483,33 @@ export default function App() {
   }, [computeLiveW1W4Map]);
 
   const handleToggleVoice = useCallback(() => {
-    setSoundEnabled((prev) => {
-      const next = !prev;
-      if (next) {
-        // Synchronously unlock Web Speech API inside user click gesture
-        const stocks = snapshot?.stocks ?? [];
-        const wallMap = computeLiveW1W4Map(stocks);
-        const firstW1 = Array.from(wallMap.values()).find((v) => v.window === 'W1') ??
-          Array.from(wallMap.values())[0];
-        if (firstW1) {
-          const spoken = speakAlertCallout({
-            windowLabel: formatWindowNameForSpeech(firstW1.window),
-            symbol: firstW1.row.symbol,
-            side: firstW1.row.side,
-            timeIst: snapshot?.timestampIst,
-            force: true,
-          });
-          if (spoken) setLastSpokenText(spoken);
-        } else {
-          const msg = 'Voice alerts on. Speaking window, stock, and time.';
-          speakRawMessage(msg);
-          setLastSpokenText(msg);
-        }
+    const next = !soundEnabledRef.current;
+    setSoundEnabled(next);
+    if (next) {
+      // Run synchronously inside the user click handler (never inside a React setState updater!)
+      unlockVoiceEngine();
+      const stocks = snapshot?.stocks ?? [];
+      const wallMap = computeLiveW1W4Map(stocks);
+      const firstW1 =
+        Array.from(wallMap.values()).find((v) => v.window === 'W1') ??
+        Array.from(wallMap.values())[0];
+      if (firstW1) {
+        const spoken = speakAlertCallout({
+          windowLabel: formatWindowNameForSpeech(firstW1.window),
+          symbol: firstW1.row.symbol,
+          side: firstW1.row.side,
+          timeIst: snapshot?.timestampIst,
+          force: true,
+        });
+        if (spoken) setLastSpokenText(spoken);
       } else {
-        stopVoiceAlerts();
+        const msg = 'Voice alerts on. Speaking window, stock, and time.';
+        speakRawMessage(msg);
+        setLastSpokenText(msg);
       }
-      return next;
-    });
+    } else {
+      stopVoiceAlerts();
+    }
   }, [snapshot, computeLiveW1W4Map]);
 
   const handleTestVoice = useCallback(() => {
@@ -1258,6 +1296,40 @@ export default function App() {
                       {voiceScope === 'ALL' ? 'W1–W4 + 5m/1m' : '5m/1m Only'}
                     </button>
                   )}
+                  {availableVoices.length > 0 && (
+                    <select
+                      aria-label="Select alert voice"
+                      value={voiceName}
+                      onChange={(e) => {
+                        const nextName = e.target.value;
+                        setVoiceName(nextName);
+                        setSelectedVoiceName(nextName);
+                        speakRawMessage('Voice clear. 8 of 8 candles. Britannia, Put.');
+                      }}
+                      title="Pick the clearest voice on your device"
+                      className="max-w-[135px] px-1.5 py-0.5 rounded border border-slate-800 bg-[#0B1120] text-[10px] text-slate-300 focus:outline-none focus:border-cyan-500/60 cursor-pointer"
+                    >
+                      <option value="">Auto Best Voice</option>
+                      {availableVoices.map((v) => (
+                        <option key={v.name} value={v.name}>
+                          {v.name.replace(/^Microsoft |^Google /, '')} ({v.lang})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextRate = voiceRate <= 0.82 ? 0.88 : voiceRate <= 0.92 ? 0.98 : 0.8;
+                      setVoiceRate(nextRate);
+                      setSpeechRate(nextRate);
+                      speakRawMessage('Speed updated. 8 of 8 candles. Britannia, Put.');
+                    }}
+                    title="Cycle voice clarity speed (0.80x Slow & Clear · 0.88x Crisp · 0.98x Normal)"
+                    className="px-1.5 py-0.5 rounded border border-slate-800 bg-[#0B1120] text-[10px] font-mono-num text-slate-300 hover:border-slate-600 hover:text-white whitespace-nowrap cursor-pointer"
+                  >
+                    {voiceRate.toFixed(2)}x
+                  </button>
                   <button
                     type="button"
                     onClick={handleTestVoice}

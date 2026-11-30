@@ -3953,7 +3953,10 @@ export class FnoMarketEngine {
         ? 'BELOW_S1'
         : 'INSIDE';
 
-      // High Priority Cash Pivot Rule: CE above R2/R3 OR PE below S2/S3
+      // Strict Directional Cash Pivot Point Rules:
+      // - Minimum breakout for CE: Cash LTP > Pivot R1; for PE: Cash LTP < Pivot S1
+      // - Strong High-Priority zone: Cash CE > R2/R3 or PE < S2/S3
+      const cashAboveR1OrBelowS1 = isCe ? row.ltp > pivotR1 : row.ltp < pivotS1;
       const livePivotHpHit = isCe ? row.ltp > pivotR2 : row.ltp < pivotS2;
       const livePivotHpZone: 'ABOVE_R3' | 'ABOVE_R2' | 'BELOW_S3' | 'BELOW_S2' | null =
         pivotBreakoutZone === 'ABOVE_R3' ||
@@ -3962,7 +3965,6 @@ export class FnoMarketEngine {
         pivotBreakoutZone === 'BELOW_S2'
           ? pivotBreakoutZone
           : null;
-      const pivotSideStillValid = isCe ? row.ltp > pivotP : row.ltp < pivotP;
 
       // Exact ATM Option Floor Pivots (P, R1, R2, R3) projected from previous completed day OHLC
       const optDteNow = Math.max(0.5, this.computeDaysToExpiry());
@@ -4000,6 +4002,7 @@ export class FnoMarketEngine {
           : 'OPT_BELOW_P';
       // Mandatory Option Breakout Rule: Stock Option Price MUST be strictly above Option Pivot R1/R2/R3
       const optionAbovePivotR1 = row.option.ltp > optionPivotR1;
+      const optionAbovePivotR2 = row.option.ltp > optionPivotR2;
 
       // Exact Positional Detection Time & Sticky High-Priority Tracking
       // Persists per NSE session + symbol + side so qualifying breakouts stay locked cleanly
@@ -4043,16 +4046,21 @@ export class FnoMarketEngine {
         (rsi6Aligned && (sma20Aligned || supertrendAligned)) ||
         (h1OptRsi5Aligned && rvolAligned && cashSharesAligned);
 
-      // Strict Tradeable HIGH PRIORITY Rule:
-      // 1) Option Price strictly ABOVE Option Pivot R1 / R2 / R3 (mandatory — no options below R1!)
-      // 2) Full 7/7 Alignment (TOP HIGHEST PRIORITY!) OR (Score > 69 AND Cash CE > R2/R3 or PE < S2/S3)
-      //    (or already locked today while holding score >= 55, Option > R1, and right side of Cash Pivot P)
-      const isStickyKeptHighPriority =
+      // Strict Tradeable HIGH PRIORITY Candidate Rule (later capped to Top 12 elite setups):
+      // 1) Mandatory Cash Breakout: CE strictly > Pivot R2/R3, PE strictly < Pivot S2/S3
+      // 2) Mandatory ATM Option Breakout: Option LTP strictly > Option Pivot R1/R2/R3
+      // 3) Conviction Floor: >= 6/7 conditions (no weak 4/7 or 5/7 noise!)
+      // 4) Either Full 7/7 Alignment (Score >= 70) — ALWAYS #1 TOP PRIORITY —
+      //    OR 6/7 Double-Pivot Breakout (Score >= 76 + Option > R2/R3)
+      const qualifiesLiveHpNow =
         missingReasons.length === 0 &&
+        livePivotHpHit &&
         optionAbovePivotR1 &&
-        (isFullSevenOfSeven ||
-          (totalScore >= 70 && livePivotHpHit) ||
-          (previouslyLockedPivotHp && totalScore >= 55 && pivotSideStillValid));
+        sevenConditionScore >= 6 &&
+        ((isFullSevenOfSeven && totalScore >= 70) ||
+          (totalScore >= 76 && optionAbovePivotR2));
+
+      const isStickyKeptHighPriority = qualifiesLiveHpNow;
 
       let tier: PositionalPriorityTier;
       let tierLabel: PositionalPrioritySignal['tierLabel'];
@@ -4062,7 +4070,7 @@ export class FnoMarketEngine {
       } else if (isStickyKeptHighPriority) {
         tier = 'HIGH_PRIORITY';
         tierLabel = 'HIGH PRIORITY';
-      } else if (optionAbovePivotR1 && totalScore >= 60) {
+      } else if (cashAboveR1OrBelowS1 && optionAbovePivotR1 && totalScore >= 60) {
         tier = 'STRENGTHENING';
         tierLabel = 'STRENGTHENING';
       } else if (totalScore >= 50) {
@@ -4158,8 +4166,7 @@ export class FnoMarketEngine {
         }
 
         const hit70Now = totalScore >= 70;
-        const hitHpNow =
-          optionAbovePivotR1 && (isFullSevenOfSeven || (totalScore >= 70 && livePivotHpHit));
+        const hitHpNow = qualifiesLiveHpNow;
         rec = {
           sessionDateIso,
           side: row.side,
@@ -4193,7 +4200,7 @@ export class FnoMarketEngine {
           rec.above70OptionLtp = Number(row.option.ltp.toFixed(2));
           registryDirty = true;
         }
-        if (optionAbovePivotR1 && (isFullSevenOfSeven || (totalScore >= 70 && livePivotHpHit))) {
+        if (qualifiesLiveHpNow) {
           if (rec.pivotHpAtMs === null) {
             rec.pivotHpAtMs = nowMs;
             rec.pivotHpAtIst = nowIst;
@@ -4324,7 +4331,7 @@ export class FnoMarketEngine {
         pivotS2,
         pivotS3,
         pivotBreakoutZone,
-        pivotHighPriorityQualified: (livePivotHpHit || previouslyLockedPivotHp) && optionAbovePivotR1,
+        pivotHighPriorityQualified: cashAboveR1OrBelowS1 && optionAbovePivotR1 && (isFullSevenOfSeven || livePivotHpHit),
         optionPivotP,
         optionPivotR1,
         optionPivotR2,
@@ -4412,13 +4419,26 @@ export class FnoMarketEngine {
       return b.activityScore - a.activityScore;
     });
 
+    // Cap HIGH_PRIORITY to Top 12 highest-conviction setups so broad index rally days
+    // never flood IMP Positional with 50-65+ noisy stocks; excess candidates move to STRENGTHENING.
+    const MAX_HIGH_PRIORITY = 12;
+    let hpAssigned = 0;
+
     ranked.forEach((row, idx) => {
       const pp = row.positionalPriority!;
       const rank = idx + 1;
       pp.rank = rank;
       const isActive = pp.tier !== 'WAIT';
+      if (isActive && pp.tier === 'HIGH_PRIORITY') {
+        hpAssigned += 1;
+        if (hpAssigned > MAX_HIGH_PRIORITY) {
+          pp.tier = 'STRENGTHENING';
+          pp.tierLabel = 'STRENGTHENING';
+          pp.stickyHighPriority = false;
+        }
+      }
       pp.isTopTwo = isActive && rank <= 2 && pp.optionAbovePivotR1 && pp.totalScore >= 60;
-      // Gold highlight strictly for HIGH_PRIORITY (Option > R1/R2/R3 + Cash CE>R2/R3 or PE<S2/S3 + >69)
+      // Gold highlight strictly for Top-12 HIGH_PRIORITY elite setups
       pp.isGoldHighlight = isActive && pp.tier === 'HIGH_PRIORITY';
     });
   }

@@ -221,12 +221,13 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
 }) => {
   const { getHoverProps, dismissHover } = useStockHover();
   const [chartTf, setChartTf] = useState<MiniChartTf>('1h');
-  const [tierFilter, setTierFilter] = useState<'ALL' | 'STICKY_70' | PositionalPriorityTier>('ALL');
+  const [tierFilter, setTierFilter] = useState<'ALL' | 'STICKY_70' | PositionalPriorityTier>('HIGH_PRIORITY');
+  const [pivotFilter, setPivotFilter] = useState<'ALL' | 'R1_S1' | 'R2_S2' | 'R3_S3' | 'SEVEN_OF_SEVEN'>('ALL');
   const [sideFilter, setSideFilter] = useState<'ALL' | Side>('ALL');
   const [orDiscoveryOnly, setOrDiscoveryOnly] = useState<boolean>(false);
   const [wallWindow, setWallWindow] = useState<WallWindowFilter>('ALL');
   const [wallSeatOrder, setWallSeatOrder] = useState<WallSeatOrder>('GAPBOARD_26');
-  const [sectionMode, setSectionMode] = useState<SectionMode>('BOTH');
+  const [sectionMode, setSectionMode] = useState<SectionMode>('SCORECARD');
   const [spotlightLimit, setSpotlightLimit] = useState<2 | 4 | 6 | 99>(4);
   const [scorecardSort, setScorecardSort] = useState<ScorecardSortMode>('SCORE');
   const [miniCharts, setMiniCharts] = useState<Record<string, OptionMiniChartItem>>({});
@@ -261,7 +262,12 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
       const pp = s.positionalPriority;
       const t = pp?.tier ?? 'LOW_PRIORITY';
       c[t]++;
-      if (pp && pp.tier !== 'WAIT' && pp.optionAbovePivotR1) {
+      if (
+        pp &&
+        pp.tier !== 'WAIT' &&
+        pp.optionAbovePivotR1 &&
+        pp.pivotBreakoutZone !== 'INSIDE'
+      ) {
         c.OPT_ABOVE_R1++;
       }
     }
@@ -386,8 +392,29 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
       const pp = s.positionalPriority;
       if (!pp) return false;
       if (tierFilter === 'STICKY_70') {
-        if (pp.tier === 'WAIT' || !pp.optionAbovePivotR1) return false;
+        if (pp.tier === 'WAIT' || !pp.optionAbovePivotR1 || pp.pivotBreakoutZone === 'INSIDE') {
+          return false;
+        }
       } else if (tierFilter !== 'ALL' && pp.tier !== tierFilter) {
+        return false;
+      }
+      if (pivotFilter === 'R1_S1' && pp.pivotBreakoutZone === 'INSIDE') {
+        return false;
+      } else if (
+        pivotFilter === 'R2_S2' &&
+        pp.pivotBreakoutZone !== 'ABOVE_R2' &&
+        pp.pivotBreakoutZone !== 'ABOVE_R3' &&
+        pp.pivotBreakoutZone !== 'BELOW_S2' &&
+        pp.pivotBreakoutZone !== 'BELOW_S3'
+      ) {
+        return false;
+      } else if (
+        pivotFilter === 'R3_S3' &&
+        pp.pivotBreakoutZone !== 'ABOVE_R3' &&
+        pp.pivotBreakoutZone !== 'BELOW_S3'
+      ) {
+        return false;
+      } else if (pivotFilter === 'SEVEN_OF_SEVEN' && pp.sevenConditionScore < 7) {
         return false;
       }
       if (sideFilter !== 'ALL' && s.side !== sideFilter) return false;
@@ -403,7 +430,7 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
       });
     }
     return list;
-  }, [rankedByPriority, tierFilter, sideFilter, orDiscoveryOnly, scorecardSort]);
+  }, [rankedByPriority, tierFilter, pivotFilter, sideFilter, orDiscoveryOnly, scorecardSort]);
 
   const handleTestPositionalVoice = () => {
     const sample = topTwoStocks[0] ?? rankedByPriority[0];
@@ -551,22 +578,22 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
           </div>
         </div>
 
-        {/* 6 Priority Classification Filter Cards (Rule: Option > R1/R2/R3 + Cash CE>R2/R3 or PE<S2/S3 + >69) */}
+        {/* 6 Priority Classification Filter Cards (Strict Pivot Point: CE > R1 / PE < S1 + Opt > R1 + Top 15 Cap) */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
           {(
             [
               {
                 id: 'HIGH_PRIORITY' as const,
                 label: 'HIGH PRIORITY',
-                range: 'CE>R2·PE<S2·Opt>R1',
+                range: 'Top 12 · 7/7 First',
                 count: tierCounts.HIGH_PRIORITY,
                 tone: 'text-amber-300',
                 activeBorder: 'border-amber-400 bg-amber-950/45',
               },
               {
                 id: 'STICKY_70' as const,
-                label: 'OPT > R1/R2/R3',
-                range: 'Option Breakout',
+                label: 'CE>R1 · PE<S1',
+                range: 'Cash + Opt > R1',
                 count: tierCounts.OPT_ABOVE_R1,
                 tone: 'text-emerald-300',
                 activeBorder: 'border-emerald-400/80 bg-emerald-950/30',
@@ -574,7 +601,7 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
               {
                 id: 'STRENGTHENING' as const,
                 label: 'STRENGTHENING',
-                range: 'Opt>R1 · Pre-R2/S2',
+                range: 'CE>R1·PE<S1·Opt>R1',
                 count: tierCounts.STRENGTHENING,
                 tone: 'text-emerald-400',
                 activeBorder: 'border-emerald-500/70 bg-emerald-950/30',
@@ -582,7 +609,7 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
               {
                 id: 'WATCH' as const,
                 label: 'WATCH',
-                range: '50–59 / Opt≤R1',
+                range: 'Inside Pivot / 50–59',
                 count: tierCounts.WATCH,
                 tone: 'text-sky-300',
                 activeBorder: 'border-sky-500/70 bg-sky-950/30',
@@ -632,13 +659,13 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
         </div>
       </div>
 
-      {/* 2) High-Priority Positional Opportunities (CE > R2/R3 · PE < S2/S3 · Option > Pivot R1/R2/R3 Only) */}
+      {/* 2) High-Priority Positional Opportunities (7/7 Top Priority · CE > R1/R2/R3 · PE < S1/S2/S3 · Opt > R1 · Top 15 Cap) */}
       <div className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-amber-400" />
             <h3 className="font-display font-semibold text-sm text-slate-100">
-              High-Priority Positional (7/7 Top Priority · CE &gt; R2/R3 · PE &lt; S2/S3 · Opt &gt; R1/R2/R3)
+              High-Priority Positional (7/7 Top Priority · CE &gt; R2/R3 · PE &lt; S2/S3 · Opt &gt; R1 · Top 12 Cap)
             </h3>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -982,11 +1009,11 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
               <Crown className="w-4 h-4 text-amber-400 shrink-0" />
               <div>
                 <h3 className="font-display font-semibold text-sm text-amber-200">
-                  High-Priority Session Lock ({stickyAbove70Stocks.length} Tradeable Breakouts)
+                  High-Priority Elite List ({stickyAbove70Stocks.length} / Top 12 Cap)
                 </h3>
                 <p className="text-[11px] text-slate-400">
-                  7/7 Full Alignment is ranked #1 Top Highest Priority · followed by CE above Cash
-                  R2/R3, PE below Cash S2/S3, and ATM Option strictly above Option Pivot R1/R2/R3.
+                  Strict institutional filter: CE above Cash R2/R3, PE below Cash S2/S3, ATM Option
+                  &gt; R1/R2/R3, Score ≥ 70, and 7/7 Full Alignment always ranked #1.
                 </p>
               </div>
             </div>
@@ -1382,14 +1409,52 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
           <div className="px-3.5 py-2.5 border-b border-slate-800 bg-[#131C2E] flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="font-display font-semibold text-sm text-slate-100">
-                Positional Priority — ZGL Scorecard ({filteredScorecard.length})
+                Positional Priority — ZGL Scorecard ({filteredScorecard.length}
+                {tierFilter !== 'ALL' ? ` · ${tierFilter === 'STICKY_70' ? 'CE>R1/PE<S1' : tierFilter.replace('_', ' ')}` : ''})
               </h3>
+              {tierFilter !== 'ALL' && (
+                <button
+                  type="button"
+                  onClick={() => setTierFilter('ALL')}
+                  className="px-2 py-0.5 rounded border border-slate-700 bg-[#0B1120] text-[10.5px] font-mono-num text-slate-300 hover:border-sky-500/60 hover:text-white cursor-pointer"
+                >
+                  Show All ({rankedByPriority.length})
+                </button>
+              )}
               <span className="text-[11px] text-slate-400">
                 Click any row to open Full ATM Option Chart
               </span>
             </div>
 
             <div className="flex flex-wrap items-center gap-2 text-xs">
+              {/* Pivot Point Directional Filter (CE > R1 / PE < S1, R2/S2, R3/S3, 7/7 Only) */}
+              <div className="inline-flex rounded border border-slate-800 bg-[#0B1120] p-0.5 text-[11px] font-mono-num">
+                {(
+                  [
+                    ['ALL', 'All Pivots'],
+                    ['R1_S1', 'CE>R1·PE<S1'],
+                    ['R2_S2', 'CE>R2·PE<S2'],
+                    ['R3_S3', 'CE>R3·PE<S3'],
+                    ['SEVEN_OF_SEVEN', '7/7 Only'],
+                  ] as const
+                ).map(([pv, lbl]) => (
+                  <button
+                    key={pv}
+                    type="button"
+                    onClick={() => setPivotFilter(pv)}
+                    className={`px-2 py-0.5 rounded cursor-pointer ${
+                      pivotFilter === pv
+                        ? pv === 'SEVEN_OF_SEVEN'
+                          ? 'bg-amber-500 text-slate-950 font-bold'
+                          : 'bg-emerald-600 text-white font-semibold'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+
               <div className="inline-flex rounded border border-slate-800 bg-[#0B1120] p-0.5 text-[11px]">
                 <button
                   type="button"
