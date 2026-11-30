@@ -1,0 +1,163 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-sans: "DM Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: #0b1120;
+    color: #f1f5f9;
+  }
+
+  .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono-num {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Subtle custom scrollbars for high-density data tables */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0b1120;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #1e293b;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #334155;
+}
+
+@keyframes rsi10-row-pulse {
+  0%, 100% {
+    background-color: rgba(245, 158, 11, 0.05);
+  }
+  50% {
+    background-color: rgba(245, 158, 11, 0.16);
+  }
+}
+
+@keyframes rsi10-text-blink {
+  0%, 100% {
+    color: #fde68a;
+    text-shadow: 0 0 8px rgba(251, 191, 36, 0.65);
+  }
+  50% {
+    color: #f59e0b;
+    text-shadow: 0 0 2px rgba(245, 158, 11, 0.2);
+  }
+}
+
+.rsi10-row-flash {
+  animation: rsi10-row-pulse 1.5s ease-in-out infinite;
+}
+
+.rsi10-stock-flash {
+  animation: rsi10-text-blink 1.2s ease-in-out infinite;
+}
+
+/* Light Purple Flash: Level Guy Target Still Exists / Room Available */
+@keyframes light-purple-row-pulse {
+  0%, 100% {
+    background-color: rgba(216, 180, 254, 0.05);
+  }
+  50% {
+    background-color: rgba(216, 180, 254, 0.17);
+  }
+}
+
+@keyframes light-purple-text-blink {
+  0%, 100% {
+    color: #e9d5ff;
+    text-shadow: 0 0 8px rgba(216, 180, 254, 0.6);
+  }
+  50% {
+    color: #c084fc;
+    text-shadow: 0 0 2px rgba(192, 132, 252, 0.2);
+  }
+}
+
+.signal-row-light-purple {
+  animation: light-purple-row-pulse 1.8s ease-in-out infinite;
+}
+
+.signal-text-light-purple {
+  animation: light-purple-text-blink 1.6s ease-in-out infinite;
+}
+
+/* HIGH PRIORITY Dark Purple Flash: Levels Available + 15m RSI(10) Just Crossing > 70 */
+@keyframes dark-purple-row-pulse {
+  0%, 100% {
+    background-color: rgba(88, 28, 135, 0.24);
+    box-shadow: inset 0 0 0 1px rgba(126, 34, 206, 0.35);
+  }
+  50% {
+    background-color: rgba(107, 33, 168, 0.56);
+    box-shadow: inset 0 0 0 1px rgba(168, 85, 247, 0.8);
+  }
+}
+
+@keyframes dark-purple-text-blink {
+  0%, 100% {
+    color: #f3e8ff;
+    text-shadow: 0 0 12px rgba(147, 51, 234, 0.95), 0 0 4px rgba(168, 85, 247, 0.85);
+  }
+  50% {
+    color: #a855f7;
+    text-shadow: 0 0 4px rgba(107, 33, 168, 0.55);
+  }
+}
+
+.signal-row-dark-purple {
+  animation: dark-purple-row-pulse 0.95s ease-in-out infinite;
+}
+
+.signal-text-dark-purple {
+  animation: dark-purple-text-blink 0.95s ease-in-out infinite;
+}
+
+/* IMP POSITIONAL HIGH-PRIORITY Gold Flashing Border on Matching Option Charts */
+@keyframes imp-gold-border-pulse {
+  0%, 100% {
+    border-color: rgba(250, 204, 21, 0.95);
+    box-shadow: 0 0 0 1px rgba(250, 204, 21, 0.65), 0 0 18px rgba(245, 158, 11, 0.42);
+  }
+  50% {
+    border-color: rgba(245, 158, 11, 0.45);
+    box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.2), 0 0 6px rgba(245, 158, 11, 0.14);
+  }
+}
+
+.imp-gold-flash {
+  border-color: rgba(250, 204, 21, 0.9) !important;
+  animation: imp-gold-border-pulse 1.15s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .imp-gold-flash {
+    animation: none;
+    box-shadow: 0 0 0 1px rgba(250, 204, 21, 0.7), 0 0 12px rgba(245, 158, 11, 0.35);
+  }
+}
+
+
+

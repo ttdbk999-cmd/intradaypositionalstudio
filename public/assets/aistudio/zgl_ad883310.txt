@@ -1,0 +1,477 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © ttdbk999
+//@version=6
+indicator("zgl", shorttitle="zgl", overlay=true, max_lines_count=500, max_labels_count=500, max_bars_back=600)
+// YOUR "Levels" script (exact, dark, on top)  +  every other Nifty level drawn light underneath.
+// DRAW EVERYTHING: body AND wick swings, daily / weekly / 1-hour / 30-min, nothing removed by default.
+// Every "remove / merge" rule is still a setting (0 or off = keep all).
+// ONE script, two sets of daily levels (same maths as your two old scripts):
+//   DARK lines  = old levelzigzag_ref3  (current ZigZag levels, newest vertex skipped, nearby highs/lows clubbed 0.6%, weak neighbours dropped)
+//   LIGHT lines = old pivotfix          (every local pivot kept, merged 0.3%)
+// No tables, no ZigZag lines, no long text. Only the two colours are settings, so the chart legend stays short.
+myDark = input.color(color.rgb(230, 255, 0), "Level guy lines (electric lemon)")
+mixCol = input.bool(true, "Nifty lines: electric colour per timeframe (off = one colour)")
+colNifty = input.color(color.rgb(175, 225, 255), "Nifty levels (light sky)")
+fastMode = input.bool(true, "Fast mode (turn OFF only for Bar Replay of old days)")
+srcMode = input.string("Wick", "Swing price", options=["Wick", "Body", "Both"])
+colA = input.color(color.rgb(0, 140, 255), "Nifty daily swings (electric blue)")
+colB = input.color(color.rgb(255, 20, 147), "Nifty pivots (electric pink)")
+colW = input.color(color.rgb(255, 100, 0), "Weekly (electric orange)")
+devD = input.float(0.7, "Daily swing size % (smaller = more levels; your stock bots use 2.0)", minval=0.1, step=0.1)
+devW = input.float(1.5, "Weekly swing size %", minval=0.1, step=0.1)
+showH1 = input.bool(true, "1-hour swing levels")
+devH1 = input.float(0.35, "1-hour swing size %", minval=0.05, step=0.05)
+H1_DAYS = input.int(20, "1-hour lines: look back (days)", minval=5, maxval=120)
+clubH1 = input.float(0.0, "1-hour lines: merge swings closer than %", minval=0.0, step=0.05)
+colH1 = input.color(color.rgb(0, 255, 200), "1-hour (electric aqua)")
+show30 = input.bool(true, "30-min swing levels")
+dev30 = input.float(0.2, "30-min swing size %", minval=0.05, step=0.05)
+M30_DAYS = input.int(10, "30-min lines: look back (days)", minval=2, maxval=60)
+col30 = input.color(color.rgb(180, 0, 255), "30-min (electric purple)")
+clubA = input.float(0.0, "Level guy: club swings closer than % (your old = 0.6)", minval=0.0, step=0.1)
+nearA = input.float(0.0, "Level guy: drop weak neighbours within % (your old = 0.8, 0 = off)", minval=0.0, step=0.1)
+skipNew = input.bool(false, "Skip the newest swing (your old = on)")
+mergeB = input.float(0.0, "Pivot lines: merge closer than % (your old = 0.3)", minval=0.0, step=0.1)
+hideWeak = input.bool(true, "Hide lone 1h / 30m / pivot lines (keep only where 2+ sets agree)")
+joinPct = input.float(0.15, "Join lines closer than % (one line per zone)", minval=0.0, step=0.05)
+niftyDot = input.bool(true, "Nifty levels: dotted (looks thinner)")
+niftyStar = input.bool(true, "Nifty levels: stars along each line")
+starCount = input.int(6, "Stars per line", minval=1, maxval=12)
+starGap = input.int(30, "Gap between stars (candles)", minval=5, maxval=200)
+dotSize = input.int(2, "Dot size", minval=1, maxval=3)
+niftyStyle = niftyDot ? line.style_dotted : line.style_solid
+fade = input.int(25, "Nifty levels: lightness (0 = solid, 90 = very faint)", minval=0, maxval=90)
+colV = input.color(color.rgb(0, 255, 255), "AVWAP (electric cyan)")
+colH = input.color(color.rgb(255, 0, 40), "Prev day (electric red)")
+// ---- fixed numbers (edit here only if ever needed) ----
+WINDOW_DAYS = 85
+LEGS = 2
+DEV_PCT = 2.0
+MAX_LEVELS = 90
+CLUB_PCT = 0.6
+NEAR_PCT = 0.8
+MERGE_PCT = 0.3
+WIDTH_A = 1
+WIDTH_B = 1
+LABELS_A = true     // price label on the dark lines
+LABELS_B = false    // price label on the light lines (off = lines only)
+WEEK_WINDOW_DAYS = 730   // weekly set: ZigZag vertices of the last 2 years of WEEKLY candles
+WIDTH_W = 1
+// ==================== PIVOT HELPERS (unchanged from the old scripts) ====================
+f_local_pivot(float seriesPrice, int wing, bool isHigh) =>
+    float candidate = seriesPrice[wing]
+    bool valid = bar_index >= 2 * wing and not na(candidate)
+    if valid
+        for distance = 1 to wing
+            float older = seriesPrice[wing + distance]
+            float newer = seriesPrice[wing - distance]
+            if na(older) or na(newer)
+                valid := false
+            else if (isHigh ? (candidate <= older or candidate < newer) : (candidate >= older or candidate > newer))
+                valid := false
+    valid ? candidate : na
+f_accept_pivot(float candidate, int candidateTime, bool candidateHigh, array<float> prices, array<int> stamps, array<bool> highs, array<float> archivedPrices, array<int> archivedTimes, array<bool> archivedHighs, float devPct) =>
+    bool accepted = false
+    int n = array.size(prices)
+    if not na(candidate) and candidate > 0
+        if n == 0
+            array.push(prices, candidate)
+            array.push(stamps, candidateTime)
+            array.push(highs, candidateHigh)
+            accepted := true
+        else
+            float lastPrice = array.get(prices, n - 1)
+            bool lastHigh = array.get(highs, n - 1)
+            if candidateHigh == lastHigh
+                bool better = candidateHigh ? candidate > lastPrice : candidate < lastPrice
+                if better
+                    array.set(prices, n - 1, candidate)
+                    array.set(stamps, n - 1, candidateTime)
+                    accepted := true
+            else
+                float reversal = (candidateHigh ? candidate - lastPrice : lastPrice - candidate) / lastPrice * 100.0
+                if reversal >= devPct
+                    array.push(prices, candidate)
+                    array.push(stamps, candidateTime)
+                    array.push(highs, candidateHigh)
+                    accepted := true
+        if accepted
+            array.push(archivedPrices, candidate)
+            array.push(archivedTimes, candidateTime)
+            array.push(archivedHighs, candidateHigh)
+    accepted
+// ==================== DARK SET: daily snapshot (old ref3) ====================
+f_snap_a(int windowDays, float devPct, bool useWick, bool skipNewest, bool enabled) =>
+    var array<float> prices = array.new_float()
+    var array<int> stamps = array.new_int()
+    var array<bool> highs = array.new_bool()
+    var array<float> archivedPrices = array.new_float()
+    var array<int> archivedTimes = array.new_int()
+    var array<bool> archivedHighs = array.new_bool()
+    int wing = int(math.floor(LEGS / 2.0))
+    float bTop = useWick ? high : math.max(open, close)   // wick high or BODY top
+    float bBot = useWick ? low : math.min(open, close)    // wick low or BODY bottom
+    float ph = f_local_pivot(bTop, wing, true)
+    float pl = f_local_pivot(bBot, wing, false)
+    // one vertex per candle: LOW first, the high only if the low was not taken
+    bool lowTaken = f_accept_pivot(pl, time[wing], false, prices, stamps, highs, archivedPrices, archivedTimes, archivedHighs, devPct)
+    if not lowTaken
+        f_accept_pivot(ph, time[wing], true, prices, stamps, highs, archivedPrices, archivedTimes, archivedHighs, devPct)
+    while array.size(prices) > 600
+        array.shift(prices)
+        array.shift(stamps)
+        array.shift(highs)
+    while array.size(archivedPrices) > 1200
+        array.shift(archivedPrices)
+        array.shift(archivedTimes)
+        array.shift(archivedHighs)
+    string result = ""
+    int cutoff = time - windowDays * 86400000
+    int n = array.size(prices)
+    if n > 0 and enabled and (not fastMode or time >= timenow - 21 * 86400000)
+        for i = 0 to n - 1
+            // the newest ZigZag vertex (i == n - 1) can still move: skipped
+            if array.get(stamps, i) >= cutoff and (not skipNewest or i != n - 1)
+                float pxNow = array.get(prices, i)
+                float legL = 0.0
+                if i > 0
+                    float pxPrev = array.get(prices, i - 1)
+                    legL := math.abs(pxNow - pxPrev) / pxPrev * 100.0
+                float legR = legL
+                if i < n - 1
+                    legR := math.abs(array.get(prices, i + 1) - pxNow) / pxNow * 100.0
+                float minLeg = math.min(legL, legR)
+                string record = "L," + str.tostring(array.get(stamps, i)) + "," + str.tostring(pxNow, "#.########") + "," + (array.get(highs, i) ? "H" : "L") + "," + str.tostring(minLeg, "#.########") + ";"
+                if str.length(result) + str.length(record) > 40000
+                    runtime.error("Too many pivot records for this window.")
+                result += record
+    result
+// ==================== LIGHT SET: daily snapshot (old pivotfix) ====================
+f_snap_b(float devPct, bool useWick, bool enabled) =>
+    var array<float> prices = array.new_float()
+    var array<int> stamps = array.new_int()
+    var array<bool> highs = array.new_bool()
+    var array<float> archivedPrices = array.new_float()
+    var array<int> archivedTimes = array.new_int()
+    var array<bool> archivedHighs = array.new_bool()
+    int wing = int(math.floor(LEGS / 2.0))
+    float bTop = useWick ? high : math.max(open, close)   // wick high or BODY top
+    float bBot = useWick ? low : math.min(open, close)    // wick low or BODY bottom
+    float ph = f_local_pivot(bTop, wing, true)
+    float pl = f_local_pivot(bBot, wing, false)
+    // high first, then low (as in the old pivotfix script)
+    f_accept_pivot(ph, time[wing], true, prices, stamps, highs, archivedPrices, archivedTimes, archivedHighs, devPct)
+    f_accept_pivot(pl, time[wing], false, prices, stamps, highs, archivedPrices, archivedTimes, archivedHighs, devPct)
+    while array.size(prices) > 600
+        array.shift(prices)
+        array.shift(stamps)
+        array.shift(highs)
+    while array.size(archivedPrices) > 1200
+        array.shift(archivedPrices)
+        array.shift(archivedTimes)
+        array.shift(archivedHighs)
+    // this set keeps every accepted pivot (the old "keep replaced pivot levels" = ON)
+    string result = ""
+    int cutoff = time - WINDOW_DAYS * 86400000
+    int n = array.size(archivedPrices)
+    if n > 0 and enabled and (not fastMode or time >= timenow - 21 * 86400000)
+        for i = 0 to n - 1
+            if array.get(archivedTimes, i) >= cutoff
+                string record = "L," + str.tostring(array.get(archivedTimes, i)) + "," + str.tostring(array.get(archivedPrices, i), "#.########") + "," + (array.get(archivedHighs, i) ? "H" : "L") + ";"
+                if str.length(result) + str.length(record) > 40000
+                    runtime.error("Too many pivot records for this window.")
+                result += record
+    result
+// ==================== REQUEST COMPLETED DAILY DATA ====================
+if barstate.isfirst and not (timeframe.isintraday or (timeframe.isdaily and timeframe.multiplier == 1))
+    runtime.error("Use an intraday or 1D chart. Calculation always uses daily candles.")
+bool needB = srcMode != "Wick"
+bool needW = srcMode != "Body"
+string snapAb = request.security(syminfo.tickerid, "D", f_snap_a(WINDOW_DAYS, devD, false, skipNew, needB)[1], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on, calc_bars_count=500)
+string snapAw = request.security(syminfo.tickerid, "D", f_snap_a(WINDOW_DAYS, devD, true, skipNew, needW)[1], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on, calc_bars_count=500)
+string snapBb = request.security(syminfo.tickerid, "D", f_snap_b(devD, false, needB)[1], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on, calc_bars_count=500)
+string snapBw = request.security(syminfo.tickerid, "D", f_snap_b(devD, true, needW)[1], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on, calc_bars_count=500)
+string snapWb = request.security(syminfo.tickerid, "W", f_snap_a(WEEK_WINDOW_DAYS, devW, false, skipNew, needB)[1], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on, calc_bars_count=300)
+string snapWw = request.security(syminfo.tickerid, "W", f_snap_a(WEEK_WINDOW_DAYS, devW, true, skipNew, needW)[1], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on, calc_bars_count=300)
+string snapHb = request.security(syminfo.tickerid, "60", f_snap_a(H1_DAYS, devH1, false, skipNew, needB and showH1)[1], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on, calc_bars_count=800)
+string snapHw = request.security(syminfo.tickerid, "60", f_snap_a(H1_DAYS, devH1, true, skipNew, needW and showH1)[1], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on, calc_bars_count=800)
+string snapMb = request.security(syminfo.tickerid, "30", f_snap_a(M30_DAYS, dev30, false, skipNew, needB and show30)[1], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on, calc_bars_count=800)
+string snapMw = request.security(syminfo.tickerid, "30", f_snap_a(M30_DAYS, dev30, true, skipNew, needW and show30)[1], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on, calc_bars_count=800)
+// ---- YOUR original "Levels" script, exact maths: daily wick highs/lows, 2% reversal, 85 days, newest swing skipped ----
+string snapMyA = request.security(syminfo.tickerid, "D", f_snap_a(WINDOW_DAYS, DEV_PCT, true, true, true)[1], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on, calc_bars_count=500)
+string snapMyB = request.security(syminfo.tickerid, "D", f_snap_b(DEV_PCT, true, true)[1], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on, calc_bars_count=500)
+float tick = request.security(syminfo.tickerid, "D", syminfo.mintick)
+// ==================== READ A SNAPSHOT TEXT BACK INTO ARRAYS ====================
+f_parse(string snap, int cutoff, array<float> outPrices, array<int> outStamps, array<bool> outHighs, array<float> outLegs) =>
+    if not na(snap) and str.length(snap) > 0
+        array<string> rows = str.split(snap, ";")
+        for row in rows
+            if str.length(row) > 0
+                array<string> fields = str.split(row, ",")
+                int stamp = int(str.tonumber(array.get(fields, 1)))
+                if stamp >= cutoff
+                    array.push(outStamps, stamp)
+                    array.push(outPrices, str.tonumber(array.get(fields, 2)))
+                    array.push(outHighs, array.get(fields, 3) == "H")
+                    array.push(outLegs, array.size(fields) > 4 ? str.tonumber(array.get(fields, 4)) : 0.0)
+    true
+// ==================== ZIGZAG SET DRAWING (old ref3 rules) ====================
+f_zz_levels(string snap, int cutoff, float clubPct, float nearPct) =>
+    array<float> pA = array.new_float()
+    array<int> sA = array.new_int()
+    array<bool> hA = array.new_bool()
+    array<float> lA = array.new_float()
+    f_parse(snap, cutoff, pA, sA, hA, lA)
+    int nA = array.size(pA)
+    array<float> selA = array.new_float()
+    array<int> selATimes = array.new_int()
+    // club nearby highs and lows (oldest first, running anchor), average price, then drop weak neighbours (old ref3)
+    if nA > 0
+        array<float> cluCur = array.new_float()
+        array<float> cluSum = array.new_float()
+        array<int> cluCnt = array.new_int()
+        array<int> cluTime = array.new_int()
+        array<float> cluStr = array.new_float()
+        for i = 0 to nA - 1
+            float px = array.get(pA, i)
+            int found = -1
+            int cc = array.size(cluCur)
+            if cc > 0
+                for j = 0 to cc - 1
+                    float cur = array.get(cluCur, j)
+                    float tolerance = math.max(tick * 0.5, math.abs(cur) * clubPct / 100.0)
+                    if math.abs(px - cur) <= tolerance
+                        found := j
+                        break
+            if found == -1
+                array.push(cluCur, px)
+                array.push(cluSum, px)
+                array.push(cluCnt, 1)
+                array.push(cluTime, array.get(sA, i))
+                array.push(cluStr, array.get(lA, i))
+            else
+                array.set(cluCur, found, px)
+                array.set(cluSum, found, array.get(cluSum, found) + px)
+                array.set(cluCnt, found, array.get(cluCnt, found) + 1)
+                array.set(cluTime, found, array.get(sA, i))
+                array.set(cluStr, found, math.max(array.get(cluStr, found), array.get(lA, i)))
+        int cn = array.size(cluCur)
+        for k = 0 to cn - 1
+            int g = cn - 1 - k
+            float meanG = array.get(cluSum, g) / array.get(cluCnt, g)
+            bool weak = false
+            for d = 0 to cn - 1
+                float meanD = array.get(cluSum, d) / array.get(cluCnt, d)
+                if nearPct > 0 and d != g and array.get(cluStr, d) > array.get(cluStr, g) and math.abs(meanG - meanD) <= meanD * nearPct / 100.0
+                    weak := true
+                    break
+            if not weak
+                array.push(selA, meanG)
+                array.push(selATimes, array.get(cluTime, g))
+    array<float> out = array.new_float()
+    int totalA = array.size(selA)
+    if totalA > 0
+        for i = 0 to math.min(totalA, MAX_LEVELS) - 1
+            array.push(out, array.get(selA, i))
+    out
+// pivotfix merge for ONE side (highs or lows): newest first, fixed anchors, keep the extreme
+f_light_side(array<float> pB, array<bool> hB, bool wantHigh, float mergePct) =>
+    array<float> anc = array.new_float()
+    array<float> sel = array.new_float()
+    int nB = math.min(array.size(pB), array.size(hB))
+    if nB > 0
+        for offset = 0 to nB - 1
+            int i = nB - 1 - offset
+            if array.get(hB, i) == wantHigh
+                float px = array.get(pB, i)
+                int found = -1
+                int count = math.min(array.size(anc), array.size(sel))
+                if count > 0
+                    for j = 0 to count - 1
+                        float anchor = array.get(anc, j)
+                        if math.abs(px - anchor) <= math.max(tick * 0.5, math.abs(anchor) * mergePct / 100.0)
+                            found := j
+                            break
+                if found == -1
+                    array.push(anc, px)
+                    array.push(sel, px)
+                else if (wantHigh and px > array.get(sel, found)) or (not wantHigh and px < array.get(sel, found))
+                    array.set(sel, found, px)
+    sel
+f_light_levels(string snap, int cutoff, float mergePct) =>
+    array<float> pB = array.new_float()
+    array<int> sB = array.new_int()
+    array<bool> hB = array.new_bool()
+    array<float> lB = array.new_float()
+    f_parse(snap, cutoff, pB, sB, hB, lB)
+    array<float> out = f_light_side(pB, hB, true, mergePct)
+    array<float> lows = f_light_side(pB, hB, false, mergePct)
+    int nl = array.size(lows)
+    if nl > 0
+        for i = 0 to nl - 1
+            array.push(out, array.get(lows, i))
+    out
+// ==================== DAILY TRADE LEVELS (validated 9:15-10:00) ====================
+// AVWAP-PDL = VWAP from yesterday's LOW candle to yesterday's close (needs volume: NIFTY1!)
+// PDH       = yesterday's high
+var float cumPV = 0.0
+var float cumV  = 0.0
+var float dLow  = na
+var float ancPV = na
+var float ancV  = na
+var float avpdl = na
+if timeframe.change("D")
+    avpdl := (not na(ancPV) and cumV - ancV > 0) ? (cumPV - ancPV) / (cumV - ancV) : na
+    dLow  := na
+if na(dLow) or math.min(open, close) < dLow
+    dLow  := math.min(open, close)
+    ancPV := cumPV
+    ancV  := cumV
+cumPV += (open + close) / 2 * nz(volume)
+cumV  += nz(volume)
+pdh = request.security(syminfo.tickerid, "D", close[1], lookahead=barmerge.lookahead_on)
+pdHigh = request.security(syminfo.tickerid, "D", high[1], lookahead=barmerge.lookahead_on)
+pdLow  = request.security(syminfo.tickerid, "D", low[1], lookahead=barmerge.lookahead_on)
+// wick version of AVWAP-PDL (the one that tested best): anchor = yesterday's LOW candle, price = hlc3
+var float wPV = 0.0
+var float wV  = 0.0
+var float wLow = na
+var float wAPV = na
+var float wAV  = na
+var float avpdlW = na
+if timeframe.change("D")
+    avpdlW := (not na(wAPV) and wV - wAV > 0) ? (wPV - wAPV) / (wV - wAV) : na
+    wLow := na
+if na(wLow) or low < wLow
+    wLow := low
+    wAPV := wPV
+    wAV  := wV
+wPV += hlc3 * nz(volume)
+wV  += nz(volume)
+// ==================== DRAW: ALL SETS JOINED, ONE LINE PER ZONE ====================
+// Lines from different sets that sit within "Join lines closer than %" become ONE line.
+// The strongest set wins the colour: Level guy > Weekly > AVWAP > PDC > Pivot > 1-hour.
+// A joined line (2+ sets agree) is drawn brighter and its label shows "x2", "x3" ...
+f_add(array<float> src, int rank, color col, array<float> kp, array<int> kr, array<color> kc, array<int> kn) =>
+    int n = array.size(src)
+    if n > 0
+        for i = 0 to n - 1
+            float px = array.get(src, i)
+            int found = -1
+            int m = array.size(kp)
+            if not na(px)
+                if m > 0
+                    for j = 0 to m - 1
+                        if math.abs(px - array.get(kp, j)) <= array.get(kp, j) * joinPct / 100.0
+                            found := j
+                            break
+                if found == -1
+                    array.push(kp, px)
+                    array.push(kr, rank)
+                    array.push(kc, col)
+                    array.push(kn, 1)
+                else
+                    array.set(kn, found, array.get(kn, found) + 1)
+    true
+var array<line> drawings = array.new_line()
+var array<label> labels = array.new_label()
+if barstate.islast
+    for d in drawings
+        line.delete(d)
+    for lb in labels
+        label.delete(lb)
+    array.clear(drawings)
+    array.clear(labels)
+    int cutD = time("D") - WINDOW_DAYS * 86400000
+    array<float> kp = array.new_float()
+    array<int> kr = array.new_int()
+    array<color> kc = array.new_color()
+    array<int> kn = array.new_int()
+    bool useB = srcMode != "Wick"
+    bool useW = srcMode != "Body"
+    int cutW = time("D") - WEEK_WINDOW_DAYS * 86400000
+    int cutH = time("D") - H1_DAYS * 86400000
+    int cutM = time("D") - M30_DAYS * 86400000
+    if useB
+        f_add(f_zz_levels(snapAb, cutD, clubA, nearA), 0, colA, kp, kr, kc, kn)
+    if useW
+        f_add(f_zz_levels(snapAw, cutD, clubA, nearA), 0, colA, kp, kr, kc, kn)
+    if useB
+        f_add(f_zz_levels(snapWb, cutW, clubA, nearA), 1, colW, kp, kr, kc, kn)
+    if useW
+        f_add(f_zz_levels(snapWw, cutW, clubA, nearA), 1, colW, kp, kr, kc, kn)
+    if timeframe.isintraday
+        f_add(array.from(avpdl), 2, colV, kp, kr, kc, kn)
+        f_add(array.from(pdh), 3, colH, kp, kr, kc, kn)
+        if useW
+            f_add(array.from(avpdlW), 2, colV, kp, kr, kc, kn)
+            f_add(array.from(pdHigh), 3, colH, kp, kr, kc, kn)
+            f_add(array.from(pdLow), 3, colH, kp, kr, kc, kn)
+    if useB
+        f_add(f_light_levels(snapBb, cutD, mergeB), 4, colB, kp, kr, kc, kn)
+    if useW
+        f_add(f_light_levels(snapBw, cutD, mergeB), 4, colB, kp, kr, kc, kn)
+    if showH1 and useB
+        f_add(f_zz_levels(snapHb, cutH, clubH1, 0.0), 5, colH1, kp, kr, kc, kn)
+    if showH1 and useW
+        f_add(f_zz_levels(snapHw, cutH, clubH1, 0.0), 5, colH1, kp, kr, kc, kn)
+    if show30 and useB
+        f_add(f_zz_levels(snapMb, cutM, 0.0, 0.0), 6, col30, kp, kr, kc, kn)
+    if show30 and useW
+        f_add(f_zz_levels(snapMw, cutM, 0.0, 0.0), 6, col30, kp, kr, kc, kn)
+    int m = array.size(kp)
+    if m > 0
+        // weakest sets drawn first, level guy last (on top, never dropped by the 500-line limit)
+        for jj = 0 to m - 1
+            int j = m - 1 - jj
+            float px = array.get(kp, j)
+            int rk = array.get(kr, j)
+            int cnt = array.get(kn, j)
+            color base = array.get(kc, j)
+            // a lone line from the minor sets (pivot, 1h, 30m) is skipped; level guy, weekly, AVWAP, prev-day always stay
+            if hideWeak and rk >= 4 and cnt < 2
+                continue
+            // level guy always solid; others light, brighter when several sets agree
+            color c = color.new(mixCol ? base : colNifty, cnt >= 2 ? math.max(fade - 25, 0) : fade)
+            array.push(drawings, line.new(bar_index - 1, px, bar_index, px, extend=extend.both, color=c, style=niftyStyle, width=dotSize))
+            string name = rk == 0 ? "" : rk == 1 ? "W " : rk == 2 ? "AVWAP " : rk == 3 ? "PD " : rk == 5 ? "1h " : rk == 6 ? "30m " : ""
+            bool showLbl = rk <= 3 or cnt >= 2
+            // every Nifty line gets a small star at the right edge (price text only where useful)
+            if niftyStar
+                for k = 1 to starCount
+                    array.push(labels, label.new(bar_index - k * starGap, px, "✦", style=label.style_label_center, color=color.new(color.black, 100), textcolor=c, size=size.tiny))
+            string txt = (niftyStar ? "✦ " : "") + (showLbl ? name + str.tostring(math.round(px / tick) * tick, "#.##") + (cnt >= 2 ? "  x" + str.tostring(cnt) : "") : "")
+            if str.length(txt) > 0
+                array.push(labels, label.new(bar_index + 3, px, txt, style=label.style_label_left, color=color.new(color.black, 100), textcolor=c, size=size.small))
+// ==================== YOUR LEVELS: drawn last, on top, never joined or hidden ====================
+if barstate.islast
+    int cutMy = time("D") - WINDOW_DAYS * 86400000
+    // pivot lines (old pivotfix: every pivot, same-type merged 0.3%)
+    array<float> myB = f_light_levels(snapMyB, cutMy, MERGE_PCT)
+    int nb = array.size(myB)
+    if nb > 0
+        for i = 0 to nb - 1
+            float px = array.get(myB, i)
+            array.push(drawings, line.new(bar_index - 1, px, bar_index, px, extend=extend.both, color=myDark, width=1))
+    // ZigZag lines (old ref3: clubbed 0.6%, weak neighbours 0.8%)
+    array<float> myA = f_zz_levels(snapMyA, cutMy, CLUB_PCT, NEAR_PCT)
+    int na_ = array.size(myA)
+    if na_ > 0
+        for i = 0 to na_ - 1
+            float px = array.get(myA, i)
+            array.push(drawings, line.new(bar_index - 1, px, bar_index, px, extend=extend.both, color=myDark, width=1))
+            array.push(labels, label.new(bar_index, px, str.tostring(math.round(px / tick) * tick, "#.##"), style=label.style_none, textcolor=myDark, size=size.small))
+// ---- alerts only (no chart marks): first touch of AVWAP-PDL / PDH each day ----
+xV = ta.cross(close, avpdl)
+xH = ta.cross(close, pdh)
+var bool tV = false
+var bool tH = false
+if timeframe.change("D")
+    tV := false
+    tH := false
+if timeframe.isintraday and not na(avpdl) and not tV and xV
+    tV := true
+    alert("NIFTY crossed AVWAP-body " + str.tostring(avpdl, "#.#"), alert.freq_once_per_bar_close)
+if timeframe.isintraday and not na(pdh) and not tH and xH
+    tH := true
+    alert("NIFTY crossed PDC " + str.tostring(pdh, "#.#"), alert.freq_once_per_bar_close)

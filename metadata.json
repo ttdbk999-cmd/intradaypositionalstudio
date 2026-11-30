@@ -1,0 +1,6 @@
+{
+  "name": "NSE F&O Gapboard & Level Guy Terminal",
+  "description": "Dynamic 210+ NSE F&O stock universe workstation with Architecture v1.0 Gap Board, DARK/LIGHT Level Guy cash room analysis, volatility filters, MTF RSI matrix, and moving average crossover breakout alerts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

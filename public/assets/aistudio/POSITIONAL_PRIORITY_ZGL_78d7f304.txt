@@ -1,0 +1,60 @@
+POSITIONAL PRIORITY — ZGL
+=========================
+
+OBJECTIVE
+Identify strong F&O stock opportunities with potential for continuation into the next trading session, rather than exiting prematurely because of short-timeframe fluctuations.
+
+1. DAILY POSITIONAL INDICATORS
+- Daily RSI(6)
+- SMA20
+- SMA200
+- Supertrend (7,3)
+- Daily RVOL
+- Daily cumulative cash shares
+- Existing 7-condition match scoring with OR-based discovery
+
+2. POSITIONAL PRIORITY SCORING
+Daily trend and indicators                 25 points
+Sector strength — 1, 3, 5 and 10 days      20 points
+Daily and multi-session volume             15 points
+1-hour option RSI(5)                       15 points
+Futures price and OI alignment             10 points
+Available room to next ZGL level           10 points
+Option liquidity and bid/ask spread         5 points
+TOTAL                                     100 points
+
+3. PRIORITY CLASSIFICATION
+85–100: HIGH PRIORITY
+70–84:  STRENGTHENING
+55–69:  WATCH
+Below 55: LOW PRIORITY
+Missing or stale critical data: WAIT
+
+4. ADDITIONAL CONFIRMATION
+- Original GAPBOARD CE/PE direction
+- Sector participation and relative stock strength
+- Previous day high/low breakout
+- Exact option contract, strike and expiry
+- First recorded option premium
+- Remaining ZGL level potential
+- Sustained buying or selling activity
+
+5. CHART DISPLAY
+- Top two high-priority positional opportunities.
+- Gold flashing border on matching option charts.
+- Positional voice alerts.
+- Existing four windows and 26 chart seats (6+6+6+8).
+- No change to original intraday GAPBOARD ranking.
+
+6. HOLDING AND EXIT OBSERVATION
+- Do not exit solely because of 1-minute or 5-minute RSI weakness.
+- Monitor hourly momentum, sector reversal and underlying ZGL support/resistance.
+- Review overnight holding suitability between 3:00 PM and 3:15 PM IST.
+- Continue monitoring the exact option contract during the next trading session.
+- Assess expiry, time decay, overnight gap risk and maximum acceptable loss.
+
+Manual entry and exit only. No automatic orders.
+Positional scores measure indicator alignment, not guaranteed profitability. The scoring weights require forward testing.
+
+MAIN OBJECTIVE
+One or two quality positional opportunities with sufficient remaining potential, rather than repeatedly entering and exiting short-term movements.
