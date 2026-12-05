@@ -448,10 +448,10 @@ export const StockDetailDrawer: React.FC<StockDetailDrawerProps> = ({
                       {activeStock.positionalPriority.totalScore}/100)
                     </span>
                   )}
-                  {activeStock.positionalPriority?.detectedAtIst && (
+                  {(activeStock.firstDetectedAtIst ?? activeStock.positionalPriority?.detectedAtIst) && (
                     <span className="px-2 py-0.5 rounded border border-amber-500/50 bg-amber-950/50 text-amber-200 text-[10px] font-mono-num">
-                      DET {activeStock.positionalPriority.detectedAtIst} IST
-                      {activeStock.positionalPriority.detectedOptionLtp != null && (
+                      DET {activeStock.firstDetectedAtIst ?? activeStock.positionalPriority?.detectedAtIst} IST
+                      {activeStock.positionalPriority?.detectedOptionLtp != null && (
                         <>
                           {' '}
                           · Opt ₹{activeStock.positionalPriority.detectedOptionLtp.toFixed(1)}→₹
@@ -511,7 +511,9 @@ export const StockDetailDrawer: React.FC<StockDetailDrawerProps> = ({
                 expanded={expanded}
                 onToggleExpanded={() => setExpanded((v) => !v)}
                 positionalDetectedAtMs={activeStock.positionalPriority?.detectedAtMs ?? null}
-                positionalDetectedAtIst={activeStock.positionalPriority?.detectedAtIst ?? null}
+                positionalDetectedAtIst={
+                  activeStock.firstDetectedAtIst ?? activeStock.positionalPriority?.detectedAtIst ?? null
+                }
                 positionalDetectedOptionLtp={
                   activeStock.positionalPriority?.detectedOptionLtp ?? null
                 }

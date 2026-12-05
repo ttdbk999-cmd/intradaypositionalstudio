@@ -1,9 +1,13 @@
 import {
   Activity,
   Award,
+  BarChart2,
   Bell,
+  CalendarDays,
+  CalendarRange,
   ClipboardList,
   Compass,
+  Crosshair,
   Crown,
   Eye,
   EyeOff,
@@ -12,7 +16,6 @@ import {
   Layers,
   Pin,
   ShieldCheck,
-  SlidersHorizontal,
   TrendingUp,
   X,
 } from 'lucide-react';
@@ -27,9 +30,10 @@ interface SidebarProps {
   universeCount: number;
   coreCount: number;
   impPositionalCount: number;
+  breakoutDaysCount: number;
+  swingCoilCount: number;
   candles678Count: number;
   positionalCount: number;
-  roomValidCount: number;
   unreadAlertCount: number;
   breakoutGradeCount: number;
   activePreset: string | null;
@@ -46,9 +50,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   universeCount,
   coreCount,
   impPositionalCount,
+  breakoutDaysCount,
+  swingCoilCount,
   candles678Count,
   positionalCount,
-  roomValidCount,
   unreadAlertCount,
   breakoutGradeCount,
   activePreset,
@@ -83,6 +88,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
       count: impPositionalCount,
     },
     {
+      id: 'breakout_days',
+      label: 'Breakout Days & 52W',
+      subtitle: 'Exact Days · 2M · 3M · 6M · 52W',
+      icon: <CalendarRange className="w-4 h-4 text-sky-400" />,
+      count: breakoutDaysCount,
+    },
+    {
+      id: 'swing_coil',
+      label: 'Pre-Breakout Coils',
+      subtitle: '4/4 VCP · Trigger → GOLD',
+      icon: <Crosshair className="w-4 h-4 text-emerald-400" />,
+      count: swingCoilCount,
+    },
+    {
+      id: 'three_vol',
+      label: '3VOL Volume Suite',
+      subtitle: 'Time RVOL · Classic · Flux KDE',
+      icon: <BarChart2 className="w-4 h-4 text-cyan-400" />,
+      count: universeCount,
+    },
+    {
       id: 'candles_678',
       label: 'Candles 6/8 · 7/8 · 8/8',
       subtitle: '5m RSI(9) Streak · Opt Charts',
@@ -95,6 +121,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
       subtitle: 'W1–W4 · Report · Profit Analyzer',
       icon: <ClipboardList className="w-4 h-4" />,
       count: 20,
+    },
+    {
+      id: 'sessions_5d',
+      label: '5-Day Sessions',
+      subtitle: 'Last 5 Days · Each Day Separate',
+      icon: <CalendarDays className="w-4 h-4 text-emerald-400" />,
+      count: 5,
     },
     {
       id: 'positional',
@@ -118,13 +151,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
       count: universeCount,
     },
     {
-      id: 'volatility',
-      label: 'Volatility & Flow',
-      subtitle: 'RVOL · ATR · OI · Delivery%',
-      icon: <SlidersHorizontal className="w-4 h-4" />,
-      count: roomValidCount,
-    },
-    {
       id: 'mtf_alerts',
       label: 'Strict 7/7 Alerts',
       subtitle: 'SMA20/200 · ST(7,3) · 5m+1m RSI',
@@ -142,11 +168,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const presets = [
     { id: 'core_top20', label: 'CORE Top 10 CE + 10 PE' },
-    { id: 'late_rvol_surge', label: 'Late-Start RVOL Surges ↑' },
-    { id: 'high_shares_100k', label: 'Shares > 100k (RVOL-safe)' },
-    { id: 'level_guy_room', label: 'Level Guy Valid Room' },
-    { id: 'mtf_ma_breakout', label: 'MTF RSI + MA Breakouts' },
-    { id: 'pinch_momentum', label: 'PINCH Direction Aligned' },
+    { id: 'imp_gold_top', label: 'IMP Positional GOLD' },
+    { id: 'breakout_days_52w', label: 'Breakout Days & 52W High/Low' },
+    { id: 'candles_78_streak', label: 'Candles 7/8 · 8/8 Momentum' },
+    { id: 'mtf_ma_breakout', label: 'Strict 7/7 Confluence Alerts' },
   ];
 
   return (

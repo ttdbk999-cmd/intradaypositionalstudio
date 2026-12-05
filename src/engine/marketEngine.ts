@@ -8,6 +8,9 @@ import {
 } from '../data/fnoUniverse.js';
 import type {
   BreakoutAlert,
+  BreakoutHorizonBucket,
+  BreakoutHorizonResponse,
+  BreakoutHorizonRow,
   CandleBar,
   CapTier,
   DailySessionHistoryItem,
@@ -39,6 +42,7 @@ import type {
   RvolTrend,
   SectorIgnitionStage,
   SectorIndexSummary,
+  SectorRankChangeEvent,
   SessionTimeframeInfo,
   Side,
   StockAnalyticsRow,
@@ -51,6 +55,11 @@ import type {
   StrictAlertEngineConfig,
   StrictConfluenceSignal,
   StrictTriggerState,
+  SwingCoilWatchlistResponse,
+  ThreeVolScannerResponse,
+  ThreeVolSeriesResponse,
+  ThreeVolTimeframe,
+  ThreeVolTimeMode,
   Timeframe,
 } from '../types/market.js';
 import {
@@ -64,6 +73,12 @@ import {
   computeWilderRSI,
   detectMaCross,
 } from './indicators.js';
+import { swingCoilEngine, type SwingCoilInputStock } from './swingCoilEngine.js';
+import {
+  threeVolEngine,
+  type ThreeVolConfig,
+  type ThreeVolStockInput,
+} from './threeVolEngine.js';
 import {
   fetchLast6DaysNseArchives,
   type NseDayDeliveryEntry,
@@ -96,12 +111,21 @@ export function formatIstTime(date = new Date()): string {
   return `${hh}:${mm}:${ss}`;
 }
 
+function isNsePreOpenIst(tsMs: number): boolean {
+  const d = new Date(tsMs + 19800 * 1000);
+  const dow = d.getUTCDay();
+  if (dow < 1 || dow > 5) return false;
+  const mins = d.getUTCHours() * 60 + d.getUTCMinutes();
+  return mins >= 9 * 60 + 8 && mins < 9 * 60 + 15;
+}
+
 function isNseMarketHoursIst(tsMs: number): boolean {
   const d = new Date(tsMs + 19800 * 1000);
   const dow = d.getUTCDay();
   if (dow < 1 || dow > 5) return false;
   const mins = d.getUTCHours() * 60 + d.getUTCMinutes();
-  return mins >= 9 * 60 + 15 && mins <= 15 * 60 + 30;
+  // Include 09:08–09:15 NSE pre-open equilibrium discovery window through 15:30 close
+  return mins >= 9 * 60 + 8 && mins <= 15 * 60 + 30;
 }
 
 const __engineFilename = fileURLToPath(import.meta.url);
@@ -302,8 +326,22 @@ export class FnoMarketEngine {
   private expiryLabel = getMonthlyExpiryLabel();
   private lastSnapshot: MarketSnapshotResponse | null = null;
   private isSyncing = false;
+  private isIntradayHydrating = false;
   private lastSingleStockSyncMs = new Map<string, number>();
   private pollCycleCount = 0;
+  private sectorRankHistory: Array<{
+    ts: number;
+    ceRanks: Record<string, number>;
+    peRanks: Record<string, number>;
+  }> = [];
+  private sectorRotationLog: SectorRankChangeEvent[] = [];
+  private sectorRotationSessionDate = '';
+  private sectorRotationBootstrappedKey = '';
+  private sectorTop3EnteredAt = new Map<string, string>(); // key: `${side}:${indexName}` -> HH:MM:SS
+  private readonly sectorRotationDir = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '../../data/sector-rotation'
+  );
 
   constructor() {
     this.loadPositionalDetectionsFromDisk();
@@ -358,15 +396,51 @@ export class FnoMarketEngine {
         if (!isNseMarketHoursIst(rec.detectedAtMs)) continue;
         this.positionalDetectionRegistry.set(k, {
           ...rec,
-          pivotHpAtMs: rec.pivotHpAtMs ?? null,
-          pivotHpAtIst: rec.pivotHpAtIst ?? null,
-          pivotHpZone: rec.pivotHpZone ?? null,
-          above70AtMs: rec.above70AtMs ?? (rec.detectedScore >= 70 ? rec.detectedAtMs : null),
-          above70AtIst: rec.above70AtIst ?? (rec.detectedScore >= 70 ? rec.detectedAtIst : null),
+          highPriorityAtMs:
+            rec.highPriorityAtMs !== null && isNseMarketHoursIst(rec.highPriorityAtMs)
+              ? rec.highPriorityAtMs
+              : null,
+          highPriorityAtIst:
+            rec.highPriorityAtMs !== null && isNseMarketHoursIst(rec.highPriorityAtMs)
+              ? rec.highPriorityAtIst
+              : null,
+          pivotHpAtMs:
+            rec.pivotHpAtMs != null && isNseMarketHoursIst(rec.pivotHpAtMs)
+              ? rec.pivotHpAtMs
+              : null,
+          pivotHpAtIst:
+            rec.pivotHpAtMs != null && isNseMarketHoursIst(rec.pivotHpAtMs)
+              ? rec.pivotHpAtIst ?? null
+              : null,
+          pivotHpZone:
+            rec.pivotHpAtMs != null && isNseMarketHoursIst(rec.pivotHpAtMs)
+              ? rec.pivotHpZone ?? null
+              : null,
+          above70AtMs:
+            rec.above70AtMs != null && isNseMarketHoursIst(rec.above70AtMs)
+              ? rec.above70AtMs
+              : rec.detectedScore >= 70
+              ? rec.detectedAtMs
+              : null,
+          above70AtIst:
+            rec.above70AtMs != null && isNseMarketHoursIst(rec.above70AtMs)
+              ? rec.above70AtIst ?? rec.detectedAtIst
+              : rec.detectedScore >= 70
+              ? rec.detectedAtIst
+              : null,
           above70OptionLtp:
             rec.above70OptionLtp ?? (rec.detectedScore >= 70 ? rec.detectedOptionLtp : null),
           peakScore: rec.peakScore ?? rec.detectedScore,
-          peakScoreAtIst: rec.peakScoreAtIst ?? rec.detectedAtIst,
+          peakScoreAtIst:
+            rec.peakScoreAtIst && rec.peakScoreAtIst >= '09:08:00' && rec.peakScoreAtIst <= '15:35:00'
+              ? rec.peakScoreAtIst
+              : rec.detectedAtIst,
+          tierChangedAtIst:
+            rec.tierChangedAtIst &&
+            rec.tierChangedAtIst >= '09:08:00' &&
+            rec.tierChangedAtIst <= '15:35:00'
+              ? rec.tierChangedAtIst
+              : rec.detectedAtIst,
         });
       }
     } catch {
@@ -676,7 +750,8 @@ export class FnoMarketEngine {
     const day = ist.getUTCDay();
     const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
     if (day === 0 || day === 6) return 1.0;
-    if (mins < 9 * 60 + 15) return 0.08;
+    // During pre-open (09:08–09:15 IST), use a lean baseline so pre-open volume/fallback doesn't crush RVOL to 0.5x
+    if (mins < 9 * 60 + 15) return 0.03;
     if (mins >= 15 * 60 + 30) return 1.0;
     const elapsed = Math.max(1, mins - (9 * 60 + 15));
     const t = Math.min(1, elapsed / 375);
@@ -1228,6 +1303,639 @@ export class FnoMarketEngine {
     };
   }
 
+  /**
+   * Lookup real daily OHLCV, RVOL, Turnover, Gap%, and Daily RSI(6) for a symbol on a specific
+   * trading date (YYYY-MM-DD IST) so archive CSV exports can retroactively populate complete
+   * outcomes and filter out pre-hydration price glitches.
+   */
+  public getHistoricalSessionContext(
+    symbol: string,
+    dateIso: string
+  ): {
+    sector: string;
+    lotSize: number;
+    strikeStep: number;
+    prevClose: number | null;
+    open: number | null;
+    high: number | null;
+    low: number | null;
+    close: number | null;
+    volume: number | null;
+    turnoverCr: number | null;
+    dayRvol: number | null;
+    dailyRsi6: number | null;
+    gapPct: number | null;
+    postOpenMovePct: number | null;
+    currentSpot: number | null;
+    currentStrike: number | null;
+    currentIvPct: number | null;
+  } | null {
+    const st = this.states.get(symbol);
+    if (!st) return null;
+
+    const bars = st.dailyBars ?? [];
+    let matchIdx = -1;
+    for (let i = bars.length - 1; i >= 0; i--) {
+      const barDate = new Date(bars[i].ts + 19800 * 1000).toISOString().slice(0, 10);
+      if (barDate === dateIso) {
+        matchIdx = i;
+        break;
+      }
+    }
+
+    const baseOut = {
+      sector: st.meta.sector,
+      lotSize: st.meta.lotSize,
+      strikeStep: st.meta.strikeStep,
+      prevClose: st.prevClose > 0 ? st.prevClose : null,
+      open: null as number | null,
+      high: null as number | null,
+      low: null as number | null,
+      close: null as number | null,
+      volume: null as number | null,
+      turnoverCr: null as number | null,
+      dayRvol: null as number | null,
+      dailyRsi6: null as number | null,
+      gapPct: null as number | null,
+      postOpenMovePct: null as number | null,
+      currentSpot: st.ltp > 0 ? st.ltp : null,
+      currentStrike: st.option.strike > 0 ? st.option.strike : null,
+      currentIvPct: st.option.ivPct > 0 ? st.option.ivPct : null,
+    };
+
+    if (matchIdx < 0) return baseOut;
+
+    const b = bars[matchIdx];
+    const prev = matchIdx > 0 ? bars[matchIdx - 1] : null;
+    const prevClose = prev && prev.close > 0 ? prev.close : baseOut.prevClose;
+
+    // 20-day prior average volume for daily RVOL
+    let volSum = 0;
+    let volCnt = 0;
+    for (let j = Math.max(0, matchIdx - 20); j < matchIdx; j++) {
+      if (bars[j].volume > 0) {
+        volSum += bars[j].volume;
+        volCnt++;
+      }
+    }
+    const avgVol20 = volCnt > 0 ? volSum / volCnt : 0;
+    const dayRvol = avgVol20 > 0 && b.volume > 0 ? Number((b.volume / avgVol20).toFixed(2)) : null;
+
+    // Daily RSI(6) up to matchIdx
+    let dailyRsi6: number | null = null;
+    if (matchIdx >= 7) {
+      const closes = bars.slice(Math.max(0, matchIdx - 30), matchIdx + 1).map((x) => x.close);
+      const rsiSeries = computeWilderRSI(closes, 6);
+      const lastRsi = rsiSeries[rsiSeries.length - 1];
+      if (Number.isFinite(lastRsi)) dailyRsi6 = Number(lastRsi.toFixed(1));
+    }
+
+    const turnoverCr =
+      b.volume > 0 && b.close > 0 ? Number(((b.volume * b.close) / 1e7).toFixed(1)) : null;
+    const gapPct =
+      prevClose && prevClose > 0 && b.open > 0
+        ? Number((((b.open - prevClose) / prevClose) * 100).toFixed(2))
+        : null;
+    const postOpenMovePct =
+      b.open > 0 && b.close > 0 ? Number((((b.close - b.open) / b.open) * 100).toFixed(2)) : null;
+
+    return {
+      ...baseOut,
+      prevClose,
+      open: Number(b.open.toFixed(2)),
+      high: Number(b.high.toFixed(2)),
+      low: Number(b.low.toFixed(2)),
+      close: Number(b.close.toFixed(2)),
+      volume: b.volume,
+      turnoverCr,
+      dayRvol,
+      dailyRsi6,
+      gapPct,
+      postOpenMovePct,
+    };
+  }
+
+  /**
+   * Computes exact intraday Entry, Post-Entry Peak (High for CE / Low for PE),
+   * exact Peak Timestamp (IST), Post-Entry Worst (Low for CE / High for PE),
+   * Session High/Low (with timestamps), and active latest 5m bar High/Low
+   * directly from real NSE 5-minute OHLC bars (`st.bars5m`) + exchange dayHigh/dayLow.
+   */
+  public getIntradayBarStats(
+    symbol: string,
+    dateIso: string,
+    side: Side,
+    fromTimeIst?: string | null
+  ): {
+    sessionOpen: number;
+    sessionHigh: number;
+    sessionHighTimeIst: string;
+    sessionLow: number;
+    sessionLowTimeIst: string;
+    entryPrice: number;
+    entryTimeIst: string;
+    peakPrice: number;
+    peakTimeIst: string;
+    worstPrice: number;
+    worstTimeIst: string;
+    latestBarHigh: number;
+    latestBarLow: number;
+    latestBarTimeIst: string;
+    strikeStep: number;
+    lotSize: number;
+    ivPct: number;
+    barCount: number;
+  } | null {
+    const st = this.states.get(symbol);
+    if (!st || !st.bars5m || st.bars5m.length === 0) return null;
+
+    const toIstDate = (ts: number) => new Date(ts + 19800 * 1000).toISOString().slice(0, 10);
+    const toIstTime = (ts: number) => new Date(ts + 19800 * 1000).toISOString().slice(11, 19);
+
+    const dayBars = st.bars5m
+      .filter(
+        (b) =>
+          isNseMarketHoursIst(b.ts) &&
+          toIstDate(b.ts) === dateIso &&
+          Number.isFinite(b.open) &&
+          b.open > 0 &&
+          Number.isFinite(b.high) &&
+          b.high > 0 &&
+          Number.isFinite(b.low) &&
+          b.low > 0 &&
+          Number.isFinite(b.close) &&
+          b.close > 0
+      )
+      .sort((a, b) => a.ts - b.ts);
+
+    if (dayBars.length === 0) return null;
+
+    const latestAllBar = st.bars5m[st.bars5m.length - 1];
+    const isLatestBarSession =
+      st.isLiveSynced && latestAllBar && toIstDate(latestAllBar.ts) === dateIso;
+
+    const firstBar = dayBars[0];
+    const sessionOpen =
+      isLatestBarSession &&
+      st.openPrice > 0 &&
+      Math.abs(st.openPrice - firstBar.open) / firstBar.open <= 0.05
+        ? Number(st.openPrice.toFixed(2))
+        : Number(firstBar.open.toFixed(2));
+
+    let sessionHigh = firstBar.high;
+    let sessionHighTimeIst = toIstTime(firstBar.ts);
+    let sessionLow = firstBar.low;
+    let sessionLowTimeIst = toIstTime(firstBar.ts);
+
+    for (const b of dayBars) {
+      const t = toIstTime(b.ts);
+      if (b.high > sessionHigh) {
+        sessionHigh = b.high;
+        sessionHighTimeIst = t;
+      }
+      if (b.low < sessionLow) {
+        sessionLow = b.low;
+        sessionLowTimeIst = t;
+      }
+    }
+
+    if (isLatestBarSession) {
+      if (
+        st.dayHigh > sessionHigh &&
+        Math.abs(st.dayHigh - sessionHigh) / Math.max(1, sessionHigh) <= 0.02
+      ) {
+        sessionHigh = st.dayHigh;
+      }
+      if (
+        st.dayLow > 0 &&
+        st.dayLow < sessionLow &&
+        Math.abs(st.dayLow - sessionLow) / Math.max(1, sessionLow) <= 0.02
+      ) {
+        sessionLow = st.dayLow;
+      }
+    }
+
+    let entryIdx = 0;
+    if (fromTimeIst && /^\d{2}:\d{2}:\d{2}$/.test(fromTimeIst)) {
+      const hh = Number(fromTimeIst.slice(0, 2));
+      const mm = Number(fromTimeIst.slice(3, 5));
+      const bucketMin = Math.floor(mm / 5) * 5;
+      const bucketStr = `${String(hh).padStart(2, '0')}:${String(bucketMin).padStart(2, '0')}:00`;
+      const exactIdx = dayBars.findIndex((b) => toIstTime(b.ts) === bucketStr);
+      if (exactIdx >= 0) {
+        entryIdx = exactIdx;
+      } else {
+        const nextIdx = dayBars.findIndex((b) => toIstTime(b.ts) >= bucketStr);
+        entryIdx = nextIdx >= 0 ? nextIdx : dayBars.length - 1;
+      }
+    }
+
+    const entryBar = dayBars[entryIdx];
+    const entryBarTimeIst = toIstTime(entryBar.ts);
+    const entryTimeIst =
+      fromTimeIst &&
+      /^\d{2}:\d{2}:\d{2}$/.test(fromTimeIst) &&
+      fromTimeIst >= '09:15:00' &&
+      fromTimeIst <= '15:30:00'
+        ? fromTimeIst
+        : entryBarTimeIst;
+    const entryPrice =
+      entryIdx === 0 ? sessionOpen : Number(entryBar.open.toFixed(2));
+
+    let peakPrice = entryPrice;
+    let peakTimeIst = entryTimeIst;
+    let worstPrice = entryPrice;
+    let worstTimeIst = entryTimeIst;
+
+    for (let i = entryIdx; i < dayBars.length; i++) {
+      const b = dayBars[i];
+      const t = toIstTime(b.ts);
+      if (side === 'CE') {
+        if (b.high > peakPrice) {
+          peakPrice = b.high;
+          peakTimeIst = t;
+        }
+        if (b.low < worstPrice) {
+          worstPrice = b.low;
+          worstTimeIst = t;
+        }
+      } else {
+        if (b.low < peakPrice) {
+          peakPrice = b.low;
+          peakTimeIst = t;
+        }
+        if (b.high > worstPrice) {
+          worstPrice = b.high;
+          worstTimeIst = t;
+        }
+      }
+    }
+
+    // Snap peak/worst to exchange dayHigh/dayLow ONLY if the session extreme happened AT OR AFTER entryBarTimeIst
+    if (isLatestBarSession) {
+      if (side === 'CE') {
+        if (
+          sessionHighTimeIst >= entryBarTimeIst &&
+          st.dayHigh > peakPrice &&
+          Math.abs(st.dayHigh - peakPrice) / Math.max(1, peakPrice) <= 0.02
+        ) {
+          peakPrice = st.dayHigh;
+          peakTimeIst = sessionHighTimeIst;
+        }
+        if (
+          sessionLowTimeIst >= entryBarTimeIst &&
+          st.dayLow > 0 &&
+          st.dayLow < worstPrice &&
+          Math.abs(st.dayLow - worstPrice) / Math.max(1, worstPrice) <= 0.02
+        ) {
+          worstPrice = st.dayLow;
+          worstTimeIst = sessionLowTimeIst;
+        }
+      } else {
+        if (
+          sessionLowTimeIst >= entryBarTimeIst &&
+          st.dayLow > 0 &&
+          st.dayLow < peakPrice &&
+          Math.abs(st.dayLow - peakPrice) / Math.max(1, peakPrice) <= 0.02
+        ) {
+          peakPrice = st.dayLow;
+          peakTimeIst = sessionLowTimeIst;
+        }
+        if (
+          sessionHighTimeIst >= entryBarTimeIst &&
+          st.dayHigh > worstPrice &&
+          Math.abs(st.dayHigh - worstPrice) / Math.max(1, worstPrice) <= 0.02
+        ) {
+          worstPrice = st.dayHigh;
+          worstTimeIst = sessionHighTimeIst;
+        }
+      }
+    }
+
+    const latestBar = dayBars[dayBars.length - 1];
+    const strikeStep = inferStrikeStep(entryPrice);
+
+    return {
+      sessionOpen: Number(sessionOpen.toFixed(2)),
+      sessionHigh: Number(sessionHigh.toFixed(2)),
+      sessionHighTimeIst,
+      sessionLow: Number(sessionLow.toFixed(2)),
+      sessionLowTimeIst,
+      entryPrice: Number(entryPrice.toFixed(2)),
+      entryTimeIst,
+      peakPrice: Number(peakPrice.toFixed(2)),
+      peakTimeIst,
+      worstPrice: Number(worstPrice.toFixed(2)),
+      worstTimeIst,
+      latestBarHigh: Number(latestBar.high.toFixed(2)),
+      latestBarLow: Number(latestBar.low.toFixed(2)),
+      latestBarTimeIst: toIstTime(latestBar.ts),
+      strikeStep,
+      lotSize: st.meta.lotSize,
+      ivPct: st.option.ivPct > 0 ? st.option.ivPct : 28,
+      barCount: dayBars.length,
+    };
+  }
+
+  /**
+   * For mid-day server restarts (when W1-W4 recorder booted after 09:20 IST and a stock has no
+   * explicit positional/m5-streak detection time), find the earliest real NSE 5-minute bar on
+   * `dateIso` where the stock broke out in `side` direction so entry & peak are anchored to the
+   * true morning breakout rather than the mid-day boot timestamp.
+   */
+  public findEarliestBreakoutBarIst(
+    symbol: string,
+    dateIso: string,
+    side: Side
+  ): string | null {
+    const st = this.states.get(symbol);
+    if (!st || !st.bars5m || st.bars5m.length === 0) return null;
+
+    const toIstDate = (ts: number) => new Date(ts + 19800 * 1000).toISOString().slice(0, 10);
+    const toIstTime = (ts: number) => new Date(ts + 19800 * 1000).toISOString().slice(11, 19);
+
+    const dayBars = st.bars5m
+      .filter(
+        (b) =>
+          isNseMarketHoursIst(b.ts) &&
+          toIstDate(b.ts) === dateIso &&
+          b.open > 0 &&
+          b.close > 0
+      )
+      .sort((a, b) => a.ts - b.ts);
+
+    if (dayBars.length === 0) return null;
+
+    const latestAllBar = st.bars5m[st.bars5m.length - 1];
+    const isLatestBarSession =
+      st.isLiveSynced && latestAllBar && toIstDate(latestAllBar.ts) === dateIso;
+    const open0 =
+      isLatestBarSession &&
+      st.openPrice > 0 &&
+      Math.abs(st.openPrice - dayBars[0].open) / dayBars[0].open <= 0.05
+        ? st.openPrice
+        : dayBars[0].open;
+    const prevClose = st.prevClose > 0 ? st.prevClose : open0;
+
+    // 1. Opening gap + immediate continuation in side direction right at 09:15
+    const b0 = dayBars[0];
+    if (
+      side === 'CE' &&
+      ((open0 >= prevClose * 1.005 && b0.close >= open0 * 1.002) || b0.close >= open0 * 1.008)
+    ) {
+      return toIstTime(b0.ts);
+    }
+    if (
+      side === 'PE' &&
+      ((open0 <= prevClose * 0.995 && b0.close <= open0 * 0.998) || b0.close <= open0 * 0.992)
+    ) {
+      return toIstTime(b0.ts);
+    }
+
+    // 2. Earliest 5m candle expanding >= 0.6% from open in side direction with directional body
+    for (const b of dayBars) {
+      if (side === 'CE') {
+        if ((b.close >= open0 * 1.006 && b.close > b.open) || b.close >= open0 * 1.01) {
+          return toIstTime(b.ts);
+        }
+      } else {
+        if ((b.close <= open0 * 0.994 && b.close < b.open) || b.close <= open0 * 0.99) {
+          return toIstTime(b.ts);
+        }
+      }
+    }
+
+    // 3. Fallback: earliest bar closing in side direction past open
+    for (const b of dayBars) {
+      if (side === 'CE' && b.close > open0 * 1.002) return toIstTime(b.ts);
+      if (side === 'PE' && b.close < open0 * 0.998) return toIstTime(b.ts);
+    }
+
+    return toIstTime(dayBars[0].ts);
+  }
+
+  /**
+   * Computes exact intraday Option Bottom (Low) -> Option Peak (High) and matching Spot Bottom -> Peak
+   * directly from the EXACT same `buildOptionCandlesFromCash` 5-minute option series rendered on
+   * the Option Chart (`StockHoverChart` / `StockDetailDrawer`), guaranteeing 100% parity between
+   * the Option Chart, W1-W4 cards, Daily Records, and CSV exports.
+   */
+  public getIntradayOptionChartStats(
+    symbol: string,
+    dateIso: string,
+    side: Side
+  ): {
+    strike: number;
+    optionSymbol: string;
+    lotSize: number;
+    ivPct: number;
+    optOpen: number;
+    optBottom: number;
+    optBottomTimeIst: string;
+    optPeak: number;
+    optPeakTimeIst: string;
+    dayOptLow: number;
+    dayOptHigh: number;
+    optGainPerShare: number;
+    optGainPct: number;
+    peakLotPnlRs: number;
+    spotOpen: number;
+    spotBottom: number;
+    spotPeak: number;
+    spotMovePct: number;
+    daySpotLow: number;
+    daySpotHigh: number;
+  } | null {
+    const st = this.states.get(symbol);
+    if (!st || !st.bars5m || st.bars5m.length === 0) return null;
+
+    const toIstDate = (ts: number) => new Date(ts + 19800 * 1000).toISOString().slice(0, 10);
+    const toIstTime = (ts: number) => new Date(ts + 19800 * 1000).toISOString().slice(11, 19);
+
+    const allValid5m = st.bars5m.filter(
+      (b) =>
+        isNseMarketHoursIst(b.ts) &&
+        Number.isFinite(b.open) &&
+        b.open > 0 &&
+        Number.isFinite(b.high) &&
+        b.high > 0 &&
+        Number.isFinite(b.low) &&
+        b.low > 0 &&
+        Number.isFinite(b.close) &&
+        b.close > 0
+    );
+    if (allValid5m.length === 0) return null;
+
+    const dayIndices: number[] = [];
+    for (let i = 0; i < allValid5m.length; i++) {
+      if (toIstDate(allValid5m[i].ts) === dateIso) dayIndices.push(i);
+    }
+    if (dayIndices.length === 0) return null;
+
+    const dteDays = this.computeDaysToExpiry();
+    const expiryInfo = computeActiveNseMonthlyExpiry();
+
+    // Use the exact displayed Option Contract when side matches (100% identical to Option Chart).
+    // For opposite-side historical records, construct an ATM contract at session open with same IV.
+    let contract: OptionContractSnapshot = st.option;
+    if (st.option.side !== side) {
+      const refSpot = allValid5m[dayIndices[0]].open;
+      const step = inferStrikeStep(refSpot);
+      const strike = Math.round(refSpot / step) * step;
+      const sigma = Math.max(0.14, Math.min(0.85, (st.option.ivPct || 28) / 100));
+      const latestSpot = allValid5m[allValid5m.length - 1].close;
+      const estLtp = Math.max(0.25, this.priceBlackScholes(latestSpot, strike, dteDays, sigma, side));
+      contract = {
+        ...st.option,
+        side,
+        strike,
+        optionSymbol: `${symbol}${expiryInfo.label}${strike}${side}`,
+        ltp: Number(estLtp.toFixed(2)),
+      };
+    }
+
+    // Build option candles over the EXACT same 375-bar 5m window as getStockDetail so clampedScale is 100% identical!
+    const window5m = allValid5m.slice(-375);
+    const optCandlesAll = this.buildOptionCandlesFromCash(window5m, contract, dteDays);
+
+    const dayPairs: Array<{ spot: CandleBar; opt: CandleBar; timeIst: string }> = [];
+    for (let i = 0; i < window5m.length; i++) {
+      if (toIstDate(window5m[i].ts) === dateIso && optCandlesAll[i]) {
+        dayPairs.push({
+          spot: window5m[i],
+          opt: optCandlesAll[i],
+          timeIst: toIstTime(window5m[i].ts),
+        });
+      }
+    }
+    if (dayPairs.length === 0) return null;
+
+    const latestAllBar = allValid5m[allValid5m.length - 1];
+    const isLatestBarSession =
+      st.isLiveSynced && latestAllBar && toIstDate(latestAllBar.ts) === dateIso;
+
+    let dayOptLow = Infinity;
+    let dayOptHigh = -Infinity;
+    let daySpotLow = Infinity;
+    let daySpotHigh = -Infinity;
+
+    // Causal Bottom -> Peak scan: finds the exact Option Bottom (Low) followed by its Peak (High)
+    // so peak timestamp is ALWAYS >= bottom timestamp and captures the full Bottom-to-Peak move.
+    let runMinOpt = Infinity;
+    let runMinOptTime = dayPairs[0].timeIst;
+    let runMinSpot = side === 'CE' ? dayPairs[0].spot.low : dayPairs[0].spot.high;
+
+    let bestGain = -1;
+    let optBottom = dayPairs[0].opt.low;
+    let optBottomTimeIst = dayPairs[0].timeIst;
+    let optPeak = dayPairs[0].opt.high;
+    let optPeakTimeIst = dayPairs[0].timeIst;
+    let spotBottom = side === 'CE' ? dayPairs[0].spot.low : dayPairs[0].spot.high;
+    let spotPeak = side === 'CE' ? dayPairs[0].spot.high : dayPairs[0].spot.low;
+
+    for (const p of dayPairs) {
+      if (p.opt.low < dayOptLow) dayOptLow = p.opt.low;
+      if (p.opt.high > dayOptHigh) dayOptHigh = p.opt.high;
+      if (p.spot.low < daySpotLow) daySpotLow = p.spot.low;
+      if (p.spot.high > daySpotHigh) daySpotHigh = p.spot.high;
+
+      const barSpotBottom = side === 'CE' ? p.spot.low : p.spot.high;
+      const barSpotPeak = side === 'CE' ? p.spot.high : p.spot.low;
+
+      if (p.opt.low < runMinOpt) {
+        runMinOpt = p.opt.low;
+        runMinOptTime = p.timeIst;
+        runMinSpot = barSpotBottom;
+      }
+      const gain = p.opt.high - runMinOpt;
+      if (gain > bestGain) {
+        bestGain = gain;
+        optBottom = runMinOpt;
+        optBottomTimeIst = runMinOptTime;
+        optPeak = p.opt.high;
+        optPeakTimeIst = p.timeIst;
+        spotBottom = runMinSpot;
+        spotPeak = barSpotPeak;
+      }
+    }
+
+    // Align spot day high/low with exact exchange dayHigh/dayLow when on latest session
+    if (isLatestBarSession) {
+      if (
+        st.dayHigh > daySpotHigh &&
+        Math.abs(st.dayHigh - daySpotHigh) / Math.max(1, daySpotHigh) <= 0.02
+      ) {
+        daySpotHigh = st.dayHigh;
+        if (side === 'CE' && Math.abs(spotPeak - daySpotHigh) / Math.max(1, daySpotHigh) <= 0.005) {
+          spotPeak = st.dayHigh;
+        }
+        if (side === 'PE' && Math.abs(spotBottom - daySpotHigh) / Math.max(1, daySpotHigh) <= 0.005) {
+          spotBottom = st.dayHigh;
+        }
+      }
+      if (
+        st.dayLow > 0 &&
+        st.dayLow < daySpotLow &&
+        Math.abs(st.dayLow - daySpotLow) / Math.max(1, daySpotLow) <= 0.02
+      ) {
+        daySpotLow = st.dayLow;
+        if (side === 'CE' && Math.abs(spotBottom - daySpotLow) / Math.max(1, daySpotLow) <= 0.005) {
+          spotBottom = st.dayLow;
+        }
+        if (side === 'PE' && Math.abs(spotPeak - daySpotLow) / Math.max(1, daySpotLow) <= 0.005) {
+          spotPeak = st.dayLow;
+        }
+      }
+    }
+
+    const spotOpen =
+      isLatestBarSession &&
+      st.openPrice > 0 &&
+      Math.abs(st.openPrice - dayPairs[0].spot.open) / dayPairs[0].spot.open <= 0.05
+        ? st.openPrice
+        : dayPairs[0].spot.open;
+
+    const cleanOptBottom = Math.max(0.25, Number(optBottom.toFixed(2)));
+    const cleanOptPeak = Math.max(cleanOptBottom, Number(optPeak.toFixed(2)));
+    const optGainPerShare = Number(Math.max(0, cleanOptPeak - cleanOptBottom).toFixed(2));
+    const optGainPct =
+      cleanOptBottom > 0 ? Number(((optGainPerShare / cleanOptBottom) * 100).toFixed(2)) : 0;
+    const lotSize = st.meta.lotSize > 0 ? st.meta.lotSize : 1;
+    const peakLotPnlRs = Math.max(0, Math.round(optGainPerShare * lotSize));
+    const spotMovePct =
+      spotBottom > 0
+        ? Number(
+            Math.max(
+              0,
+              ((side === 'CE' ? spotPeak - spotBottom : spotBottom - spotPeak) / spotBottom) * 100
+            ).toFixed(2)
+          )
+        : 0;
+
+    return {
+      strike: contract.strike,
+      optionSymbol: contract.optionSymbol,
+      lotSize,
+      ivPct: contract.ivPct > 0 ? contract.ivPct : 28,
+      optOpen: Number(dayPairs[0].opt.open.toFixed(2)),
+      optBottom: cleanOptBottom,
+      optBottomTimeIst,
+      optPeak: cleanOptPeak,
+      optPeakTimeIst,
+      dayOptLow: Math.max(0.25, Number(dayOptLow.toFixed(2))),
+      dayOptHigh: Math.max(0.25, Number(dayOptHigh.toFixed(2))),
+      optGainPerShare,
+      optGainPct,
+      peakLotPnlRs,
+      spotOpen: Number(spotOpen.toFixed(2)),
+      spotBottom: Number(spotBottom.toFixed(2)),
+      spotPeak: Number(spotPeak.toFixed(2)),
+      spotMovePct,
+      daySpotLow: Number(daySpotLow.toFixed(2)),
+      daySpotHigh: Number(daySpotHigh.toFixed(2)),
+    };
+  }
+
   private computeRealizedAnnualVol(dailyBars?: CandleBar[]): number | null {
     if (!dailyBars || dailyBars.length < 12) return null;
     const recent = dailyBars.slice(-22);
@@ -1767,6 +2475,76 @@ export class FnoMarketEngine {
       const low5d = prev5d.length > 0 ? Math.min(...prev5d.map((b) => b.low)) : st.prevClose * 0.99;
       const high1d = prev1dBar ? prev1dBar.high : st.prevClose * 1.005;
       const low1d = prev1dBar ? prev1dBar.low : st.prevClose * 0.995;
+
+      // Exact real trading-day breakout span & 52W proximity from full 2Y st.dailyBars
+      const dBars = st.dailyBars;
+      const dLen = dBars.length;
+      let ceBoDays = 0;
+      for (let i = dLen - 1; i >= 0; i--) {
+        if (st.ltp > dBars[i].high) ceBoDays++;
+        else break;
+      }
+      let peBoDays = 0;
+      for (let i = dLen - 1; i >= 0; i--) {
+        if (st.ltp < dBars[i].low) peBoDays++;
+        else break;
+      }
+      const slice52 = dLen > 252 ? dBars.slice(-252) : dBars;
+      let p52H = -Infinity;
+      let p52L = Infinity;
+      for (const b of slice52) {
+        if (b.high > p52H) p52H = b.high;
+        if (b.low < p52L) p52L = b.low;
+      }
+      if (!Number.isFinite(p52H) || p52H <= 0) p52H = Math.max(st.ltp, st.prevClose);
+      if (!Number.isFinite(p52L) || p52L <= 0) p52L = Math.min(st.ltp, st.prevClose);
+      const dist52H = Number((((st.ltp - p52H) / Math.max(0.01, p52H)) * 100).toFixed(2));
+      const dist52L = Number((((st.ltp - p52L) / Math.max(0.01, p52L)) * 100).toFixed(2));
+      const hasYr = slice52.length >= 200;
+      const isNew52wHigh = st.ltp > p52H && hasYr;
+      const isNew52wLow = st.ltp < p52L && hasYr;
+      const isNear52wHigh = !isNew52wHigh && dist52H >= -3.0 && dist52H <= 0;
+      const isNear52wLow = !isNew52wLow && dist52L <= 3.0 && dist52L >= 0;
+      const bhSide: Side =
+        ceBoDays > 0 && ceBoDays >= peBoDays
+          ? 'CE'
+          : peBoDays > 0
+          ? 'PE'
+          : isNear52wHigh && !isNear52wLow
+          ? 'CE'
+          : isNear52wLow && !isNear52wHigh
+          ? 'PE'
+          : st.side;
+      const bhDays = bhSide === 'CE' ? ceBoDays : peBoDays;
+      const bhSpanLabel =
+        bhSide === 'CE' && ceBoDays >= dLen && dLen >= 450
+          ? `2Y High (${dLen}D)`
+          : bhSide === 'PE' && peBoDays >= dLen && dLen >= 450
+          ? `2Y Low (${dLen}D)`
+          : bhDays >= 252
+          ? `52W+ (${bhDays}D)`
+          : bhDays >= 42
+          ? `${(bhDays / 21).toFixed(1)}M (${bhDays}D)`
+          : bhDays >= 20
+          ? `1M+ (${bhDays}D)`
+          : isNear52wHigh
+          ? `Near 52W H (${dist52H.toFixed(1)}%)`
+          : isNear52wLow
+          ? `Near 52W L (+${dist52L.toFixed(1)}%)`
+          : bhDays > 0
+          ? `${bhDays}D`
+          : 'Range';
+      const breakoutHorizon = {
+        side: bhSide,
+        breakoutDays: bhDays,
+        spanLabel: bhSpanLabel,
+        isNew52wHigh,
+        isNew52wLow,
+        isNear52wHigh,
+        isNear52wLow,
+        distTo52wHighPct: dist52H,
+        distTo52wLowPct: dist52L,
+      };
 
       let positionalBreakoutType: PositionalBreakoutType = 'NONE';
       let positionalBreakoutLabel = 'Range Bound';
@@ -2703,6 +3481,7 @@ export class FnoMarketEngine {
         positionalBreakoutLabel,
         positionalBreakoutConfirmed,
         strictConfluence,
+        breakoutHorizon,
         breakoutScore,
         breakoutReasons: reasons,
         lastTickIst: st.lastTickIst,
@@ -2881,6 +3660,93 @@ export class FnoMarketEngine {
             )
           : 0;
 
+      // Live intraday rotation velocity from recent 5m / 15m constituent candles
+      let move15mSum = 0;
+      let move15mCnt = 0;
+      let move30mSum = 0;
+      let move30mCnt = 0;
+      for (const m of members) {
+        const st = this.states.get(m.symbol);
+        if (!st) continue;
+        const b5 = st.bars5m;
+        if (b5.length >= 2) {
+          const ref15Idx = Math.max(0, b5.length - 4); // ~15 minutes ago (3 x 5m bars)
+          const ref30Idx = Math.max(0, b5.length - 7); // ~30 minutes ago (6 x 5m bars)
+          const p15 = b5[ref15Idx]?.close ?? 0;
+          const p30 = b5[ref30Idx]?.close ?? 0;
+          if (p15 > 0) {
+            move15mSum += ((m.ltp - p15) / p15) * 100;
+            move15mCnt += 1;
+          }
+          if (p30 > 0) {
+            move30mSum += ((m.ltp - p30) / p30) * 100;
+            move30mCnt += 1;
+          }
+        }
+      }
+      const recentMove15mPct =
+        move15mCnt > 0 ? Number((move15mSum / move15mCnt).toFixed(2)) : 0;
+      const recentMove30mPct =
+        move30mCnt > 0 ? Number((move30mSum / move30mCnt).toFixed(2)) : 0;
+
+      const ceStockCount = members.filter((m) => m.liveChangePct > 0.001).length;
+      const peStockCount = members.filter((m) => m.liveChangePct < -0.001).length;
+      const ceBreadthRatio = count > 0 ? ceStockCount / count : 0;
+      const peBreadthRatio = count > 0 ? peStockCount / count : 0;
+
+      // Strict directional assignment (never club CE & PE together):
+      // Primary: live sector % change; Tie-breaker when flat (0.00%): recent 15m rotation & stock breadth
+      const momentumSide: Side =
+        avgPct > 0.005
+          ? 'CE'
+          : avgPct < -0.005
+          ? 'PE'
+          : recentMove15mPct > 0.01
+          ? 'CE'
+          : recentMove15mPct < -0.01
+          ? 'PE'
+          : ceStockCount >= peStockCount
+          ? 'CE'
+          : 'PE';
+
+      // Dynamic live momentum scores that react immediately when intraday leadership rotates
+      // (e.g. IT stalling while Banking accelerates over the last 15m/30m + post-open move)
+      const rvolBoost = Math.min(2.0, Math.max(0, avgRvolTm20 - 1.0)) * 0.3;
+      const ceActiveBoost = ceStockCount > 0 ? 0.5 + rvolBoost : 0;
+      const peActiveBoost = peStockCount > 0 ? 0.5 + rvolBoost : 0;
+      const ceMomentumScore = Number(
+        (
+          avgPct * 3.0 +
+          postOpenMovePct * 1.8 +
+          recentMove15mPct * 2.0 +
+          recentMove30mPct * 1.2 +
+          ceBreadthRatio * 1.4 +
+          ceActiveBoost
+        ).toFixed(2)
+      );
+      const peMomentumScore = Number(
+        (
+          -avgPct * 3.0 +
+          -postOpenMovePct * 1.8 +
+          -recentMove15mPct * 2.0 +
+          -recentMove30mPct * 1.2 +
+          peBreadthRatio * 1.4 +
+          peActiveBoost
+        ).toFixed(2)
+      );
+
+      const ceLeaderSymbols = [...members]
+        .filter((m) => m.liveChangePct >= 0)
+        .sort((a, b) => b.liveChangePct * 2 + (b.rvolTm20 ?? 0) * 0.5 - (a.liveChangePct * 2 + (a.rvolTm20 ?? 0) * 0.5))
+        .slice(0, 4)
+        .map((m) => m.symbol);
+
+      const peLeaderSymbols = [...members]
+        .filter((m) => m.liveChangePct < 0)
+        .sort((a, b) => -b.liveChangePct * 2 + (b.rvolTm20 ?? 0) * 0.5 - (-a.liveChangePct * 2 + (a.rvolTm20 ?? 0) * 0.5))
+        .slice(0, 4)
+        .map((m) => m.symbol);
+
       const summary: SectorIndexSummary = {
         indexName: idxName,
         sector,
@@ -2903,6 +3769,24 @@ export class FnoMarketEngine {
         volatilityRegime,
         risingRank: 1,
         fallingRank: 1,
+        momentumSide,
+        ceRank: null,
+        peRank: null,
+        rankDelta: 0,
+        ceMomentumScore,
+        peMomentumScore,
+        recentMove15mPct,
+        recentMove30mPct,
+        ceStockCount,
+        peStockCount,
+        ceLeaderSymbols,
+        peLeaderSymbols,
+        updatedAtIst: nowIst,
+        becameRank1AtIst: null,
+        dethronedSector: null,
+        isFreshRank1: false,
+        rank1DurationMin: null,
+        enteredTop3AtIst: null,
         stockCount: count,
         ceWatchCount,
         peWatchCount,
@@ -2914,11 +3798,80 @@ export class FnoMarketEngine {
       }
     }
 
+    // Overall rising/falling rank by pctChange (for legacy tooltips & downstream scores)
     sectorIndices.sort((a, b) => b.pctChange - a.pctChange);
     sectorIndices.forEach((s, i) => {
       s.risingRank = i + 1;
       s.fallingRank = sectorIndices.length - i;
     });
+
+    // Strictly separate CE Sector 1..N and PE Sector 1..N ranked by live momentum + intraday rotation
+    const ceSectors = sectorIndices
+      .filter((s) => s.momentumSide === 'CE')
+      .sort((a, b) => {
+        if (b.ceMomentumScore !== a.ceMomentumScore) return b.ceMomentumScore - a.ceMomentumScore;
+        return b.pctChange - a.pctChange;
+      });
+    const peSectors = sectorIndices
+      .filter((s) => s.momentumSide === 'PE')
+      .sort((a, b) => {
+        if (b.peMomentumScore !== a.peMomentumScore) return b.peMomentumScore - a.peMomentumScore;
+        return a.pctChange - b.pctChange;
+      });
+
+    const curCeRanks: Record<string, number> = {};
+    const curPeRanks: Record<string, number> = {};
+    ceSectors.forEach((s, i) => {
+      s.ceRank = i + 1;
+      s.peRank = null;
+      curCeRanks[s.indexName] = i + 1;
+    });
+    peSectors.forEach((s, i) => {
+      s.peRank = i + 1;
+      s.ceRank = null;
+      curPeRanks[s.indexName] = i + 1;
+    });
+
+    // Record rolling 1-minute sector rank snapshots (last ~20 min) to detect live IT -> Bank rotation
+    const nowSnapMs = Date.now();
+    const lastHist = this.sectorRankHistory[this.sectorRankHistory.length - 1];
+    if (!lastHist || nowSnapMs - lastHist.ts >= 60_000) {
+      this.sectorRankHistory.push({
+        ts: nowSnapMs,
+        ceRanks: curCeRanks,
+        peRanks: curPeRanks,
+      });
+      if (this.sectorRankHistory.length > 20) {
+        this.sectorRankHistory.shift();
+      }
+    }
+    const baselineSnap =
+      this.sectorRankHistory.find((h) => nowSnapMs - h.ts <= 15 * 60_000) ??
+      this.sectorRankHistory[0];
+
+    if (baselineSnap) {
+      for (const s of ceSectors) {
+        const prev = baselineSnap.ceRanks[s.indexName];
+        if (typeof prev === 'number' && s.ceRank !== null) {
+          s.rankDelta = prev - s.ceRank; // positive = moved UP toward Sector #1
+        } else if (baselineSnap.peRanks[s.indexName] !== undefined && s.ceRank !== null) {
+          // Flipped from PE to CE!
+          s.rankDelta = Math.max(1, ceSectors.length - s.ceRank + 1);
+        }
+      }
+      for (const s of peSectors) {
+        const prev = baselineSnap.peRanks[s.indexName];
+        if (typeof prev === 'number' && s.peRank !== null) {
+          s.rankDelta = prev - s.peRank; // positive = moved UP toward PE Sector #1
+        } else if (baselineSnap.ceRanks[s.indexName] !== undefined && s.peRank !== null) {
+          // Flipped from CE to PE!
+          s.rankDelta = Math.max(1, peSectors.length - s.peRank + 1);
+        }
+      }
+    }
+
+    // Record exact IST time when any sector takes over CE Sector #1 or PE Sector #1 (live + 5m bootstrap)
+    this.syncSectorRotationTimestamps(ceSectors, peSectors, nowIst);
 
     const confirmedIdxDir = new Map<string, Side>();
     for (const s of sectorIndices) {
@@ -3000,6 +3953,9 @@ export class FnoMarketEngine {
       realPriceCount > 0 ? 'LIVE_HYBRID_NSE' : 'SIMULATED_NSE_FEED';
     this.dataSourceMode = effectiveMode;
 
+    // Evaluate Pre-Breakout Swing Coils (4/4 READY & 3/4 Pullback Coils from previous completed close + live trigger)
+    this.attachSwingCoils(rawRows);
+
     // Compute POSITIONAL PRIORITY — ZGL (100-Point Scoring) without altering GAPBOARD ranking
     this.attachPositionalPriorityScores(rawRows, sectorIndices, realPriceCount);
 
@@ -3026,6 +3982,7 @@ export class FnoMarketEngine {
       deliveryDaysLoaded: this.deliveryDaysLoaded,
       stocks: rawRows,
       sectorIndices,
+      sectorRotationLog: [...this.sectorRotationLog],
       alerts: this.buildRetainedAlerts(90),
       strictAlertConfig: { ...this.strictAlertConfig },
     };
@@ -3719,6 +4676,40 @@ export class FnoMarketEngine {
     const sectorByIdx = new Map(sectorIndices.map((s) => [s.indexName, s]));
     const sectorByName = new Map(sectorIndices.map((s) => [s.sector, s]));
 
+    // Cross-sectional universe distribution (compare RVOL & Cash Turnover against ALL live F&O stocks)
+    const universePool = realPriceCount > 0 ? rows.filter((r) => r.isLiveSynced) : rows;
+    const sortedRvols = universePool
+      .map((r) => (this.specialSessionNaRvol ? r.vol60Burst : (r.rvolTm20 ?? r.vol60Burst)))
+      .filter((v) => Number.isFinite(v))
+      .sort((a, b) => a - b);
+    const sortedTurnovers = universePool
+      .map((r) => r.turnoverCr)
+      .filter((v) => Number.isFinite(v))
+      .sort((a, b) => a - b);
+    const computePercentile = (sorted: number[], val: number): number => {
+      if (sorted.length === 0) return 50;
+      let lo = 0;
+      let hi = sorted.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (sorted[mid] <= val) lo = mid + 1;
+        else hi = mid;
+      }
+      return Math.round((lo / sorted.length) * 100);
+    };
+
+    // Time-of-day intraday volume curve so turnover thresholds work cleanly from 09:20 AM through 15:30 PM
+    const nowIstDate = new Date(Date.now() + 19800 * 1000);
+    const nowIstMins = nowIstDate.getUTCHours() * 60 + nowIstDate.getUTCMinutes();
+    const isIntradaySessionNow =
+      nowIstDate.getUTCDay() >= 1 &&
+      nowIstDate.getUTCDay() <= 5 &&
+      nowIstMins >= 9 * 60 + 15 &&
+      nowIstMins < 15 * 60 + 30;
+    const sessionVolProgress = isIntradaySessionNow
+      ? Math.min(1, Math.max(0.14, Math.pow((nowIstMins - 555) / 375, 0.72)))
+      : 1.0;
+
     for (const row of rows) {
       const aux = this.positionalAuxCache.get(row.symbol);
       const sc = row.strictConfluence;
@@ -4046,19 +5037,89 @@ export class FnoMarketEngine {
         (rsi6Aligned && (sma20Aligned || supertrendAligned)) ||
         (h1OptRsi5Aligned && rvolAligned && cashSharesAligned);
 
-      // Strict Tradeable HIGH PRIORITY Candidate Rule (later capped to Top 12 elite setups):
-      // 1) Mandatory Cash Breakout: CE strictly > Pivot R2/R3, PE strictly < Pivot S2/S3
-      // 2) Mandatory ATM Option Breakout: Option LTP strictly > Option Pivot R1/R2/R3
-      // 3) Conviction Floor: >= 6/7 conditions (no weak 4/7 or 5/7 noise!)
-      // 4) Either Full 7/7 Alignment (Score >= 70) — ALWAYS #1 TOP PRIORITY —
-      //    OR 6/7 Double-Pivot Breakout (Score >= 76 + Option > R2/R3)
+      const isPreOpenNow = isNsePreOpenIst(nowMs);
+      const cashExtremeR3S3 =
+        pivotBreakoutZone === 'ABOVE_R3' || pivotBreakoutZone === 'BELOW_S3';
+      const minCondForHp = isPreOpenNow ? 3 : 4;
+      const absLiveMovePct = Math.abs(row.liveChangePct);
+
+      // Cross-sectional universe percentiles & ₹10,000–₹40,000 1-lot institutional move capacity
+      const rvolPercentile = computePercentile(sortedRvols, effRvol);
+      const turnoverPercentile = computePercentile(sortedTurnovers, row.turnoverCr);
+      const projected1Lot3PctRs = Math.round(row.ltp * 0.03 * 0.52 * Math.max(1, row.lotSize));
+      const minTurnCrGold = isPreOpenNow ? 5 : Math.max(25, Math.round(180 * sessionVolProgress));
+      const minTurnCrStr = isPreOpenNow ? 3 : Math.max(18, Math.round(120 * sessionVolProgress));
+      const rsi15mVal = row.mtfRsi['15m']?.rsi14 ?? 50;
+      const rsi1hVal = row.mtfRsi['1h']?.rsi14 ?? 50;
+      const directionalRsiStrong = isCe
+        ? rsi15mVal >= 62 || rsi1hVal >= 62 || rsi6Daily >= 62
+        : rsi15mVal <= 38 || rsi1hVal <= 38 || rsi6Daily <= 38;
+
+      // Strict Institutional Gates (minimizes IMP Positional to true high-RVOL, high-Volume, high-RSI ₹10k–₹40k movers)
+      const goldRvolOk = isPreOpenNow
+        ? absLiveMovePct >= 1.5
+        : effRvol >= 1.5 && rvolPercentile >= 75;
+      const goldVolumeOk = isPreOpenNow
+        ? row.cashShares >= 25_000
+        : row.turnoverCr >= minTurnCrGold &&
+          turnoverPercentile >= 65 &&
+          (row.cashShares >= 100_000 || row.turnoverCr >= minTurnCrGold * 1.35);
+      const goldRsiOk = rsi5_1hOpt >= 70 && directionalRsiStrong;
+      const goldLotCapacityOk = projected1Lot3PctRs >= 7500;
+      const institutionalGatePassed =
+        goldRvolOk && goldVolumeOk && goldRsiOk && goldLotCapacityOk;
+
+      const gateFailReasons: string[] = [];
+      if (!goldRvolOk) gateFailReasons.push(`RVOL ${effRvol.toFixed(2)}x (p${rvolPercentile})`);
+      if (!goldVolumeOk)
+        gateFailReasons.push(`Turn ₹${Math.round(row.turnoverCr)}Cr (p${turnoverPercentile})`);
+      if (!goldRsiOk) gateFailReasons.push(`OptR5 ${rsi5_1hOpt.toFixed(0)} / 15m ${rsi15mVal.toFixed(0)}`);
+      if (!goldLotCapacityOk) gateFailReasons.push(`1L Cap ₹${projected1Lot3PctRs}`);
+      const gateSummary = institutionalGatePassed
+        ? `ELITE · RVOL ${effRvol.toFixed(2)}x (Top ${Math.max(1, 100 - rvolPercentile)}%) · ₹${Math.round(row.turnoverCr)}Cr · 1L Cap ₹${Math.round(projected1Lot3PctRs / 1000)}k`
+        : `Filtered: ${gateFailReasons.slice(0, 2).join(' · ')}`;
+
+      // Strict Runners-Up Gate for STRENGTHENING (no more 0.3x–0.8x dead-volume stocks!)
+      const strRvolOk = isPreOpenNow
+        ? absLiveMovePct >= 1.0
+        : effRvol >= 1.25 && rvolPercentile >= 65;
+      const strVolumeOk = isPreOpenNow
+        ? row.cashShares >= 15_000
+        : row.turnoverCr >= minTurnCrStr && turnoverPercentile >= 55;
+      const strRsiOk = rsi5_1hOpt >= 65 && directionalRsiStrong;
+
+      // Elite Institutional GOLD (HIGH PRIORITY) Rule (strictly capped to Top 6 below):
+      // Mandatory: ATM Option > R1 + Institutional Gate (RVOL >= 1.5x & Top 25%, Turnover Top 35%, 1H Opt RSI5 >= 70, Strong RSI, 1-Lot Cap >= ₹7.5k)
+      const qualifiesEliteHighScoreLeader =
+        cashAboveR1OrBelowS1 &&
+        totalScore >= 78 &&
+        sevenConditionScore >= 5 &&
+        absLiveMovePct >= 2.0;
+
+      const qualifiesTriggeredCoilBreakout =
+        Boolean(row.swingCoil) &&
+        row.swingCoil!.triggeredLive &&
+        row.swingCoil!.side === row.side &&
+        totalScore >= 64 &&
+        sevenConditionScore >= minCondForHp &&
+        absLiveMovePct >= 1.8;
+
       const qualifiesLiveHpNow =
         missingReasons.length === 0 &&
-        livePivotHpHit &&
         optionAbovePivotR1 &&
-        sevenConditionScore >= 6 &&
-        ((isFullSevenOfSeven && totalScore >= 70) ||
-          (totalScore >= 76 && optionAbovePivotR2));
+        institutionalGatePassed &&
+        ((isFullSevenOfSeven && cashAboveR1OrBelowS1 && totalScore >= 68 && absLiveMovePct >= 1.5) ||
+          (livePivotHpHit &&
+            totalScore >= 65 &&
+            sevenConditionScore >= minCondForHp &&
+            absLiveMovePct >= 2.0) ||
+          (cashExtremeR3S3 &&
+            optionAbovePivotR2 &&
+            totalScore >= 65 &&
+            sevenConditionScore >= minCondForHp &&
+            absLiveMovePct >= 2.0) ||
+          qualifiesEliteHighScoreLeader ||
+          qualifiesTriggeredCoilBreakout);
 
       const isStickyKeptHighPriority = qualifiesLiveHpNow;
 
@@ -4073,8 +5134,12 @@ export class FnoMarketEngine {
       } else if (
         cashAboveR1OrBelowS1 &&
         optionAbovePivotR1 &&
-        sevenConditionScore >= 6 &&
-        totalScore >= 70
+        totalScore >= 62 &&
+        sevenConditionScore >= minCondForHp &&
+        absLiveMovePct >= 1.5 &&
+        strRvolOk &&
+        strVolumeOk &&
+        strRsiOk
       ) {
         tier = 'STRENGTHENING';
         tierLabel = 'STRENGTHENING';
@@ -4116,13 +5181,14 @@ export class FnoMarketEngine {
       const overnightHoldReady =
         tier !== 'WAIT' &&
         totalScore >= 70 &&
-        rsi5_1hOpt >= 60 &&
+        rsi5_1hOpt >= 65 &&
+        effRvol >= 1.5 &&
         zglLevelRoom >= 6 &&
         optionLiquiditySpread >= 3;
 
+      // Only record genuine HIGH_PRIORITY / STRENGTHENING institutional setups to disk (never 100+ WATCH stocks!)
       const isQualifying =
-        tier !== 'WAIT' &&
-        totalScore >= 55 &&
+        (tier === 'HIGH_PRIORITY' || tier === 'STRENGTHENING') &&
         universeHydratedEnough &&
         (realPriceCount === 0 || row.isLiveSynced);
 
@@ -4197,7 +5263,7 @@ export class FnoMarketEngine {
         };
         this.positionalDetectionRegistry.set(regKey, rec);
         registryDirty = true;
-      } else if (rec && tier !== 'WAIT' && universeHydratedEnough) {
+      } else if (rec && tier !== 'WAIT' && universeHydratedEnough && isNseMarketHoursIst(nowMs)) {
         const nowIst = formatIstHmsFromMs(nowMs);
         if (totalScore >= 70 && rec.above70AtMs === null) {
           rec.above70AtMs = nowMs;
@@ -4336,14 +5402,56 @@ export class FnoMarketEngine {
         pivotS2,
         pivotS3,
         pivotBreakoutZone,
-        pivotHighPriorityQualified: cashAboveR1OrBelowS1 && optionAbovePivotR1 && (isFullSevenOfSeven || livePivotHpHit),
+        pivotHighPriorityQualified:
+          cashAboveR1OrBelowS1 &&
+          optionAbovePivotR1 &&
+          (isFullSevenOfSeven ||
+            livePivotHpHit ||
+            qualifiesEliteHighScoreLeader ||
+            qualifiesTriggeredCoilBreakout),
         optionPivotP,
         optionPivotR1,
         optionPivotR2,
         optionPivotR3,
         optionPivotZone,
         optionAbovePivotR1,
+        rvolPercentile,
+        turnoverPercentile,
+        projected1Lot3PctRs,
+        institutionalGatePassed,
+        gateSummary,
       };
+    }
+
+    // Single canonical first-detected IST timestamp per stock across the entire app
+    // (Sector views, W1-W4, IMP Positional, Candles, Option Chart, Daily Records)
+    const isValidDetIst = (t: string | null | undefined): t is string =>
+      typeof t === 'string' && /^\d{2}:\d{2}:\d{2}$/.test(t) && t >= '09:08:00' && t <= '15:30:00';
+    for (const row of rows) {
+      const st = this.states.get(row.symbol);
+      const latestBarTs = st?.bars5m?.[st.bars5m.length - 1]?.ts;
+      const sessionIso = latestBarTs
+        ? new Date(latestBarTs + 19800 * 1000).toISOString().slice(0, 10)
+        : new Date(Date.now() + 19800 * 1000).toISOString().slice(0, 10);
+      const posDet = isValidDetIst(row.positionalPriority?.detectedAtIst)
+        ? row.positionalPriority!.detectedAtIst!
+        : null;
+      const m5Det = isValidDetIst(row.strictConfluence?.m5StreakFirstAppearedIst)
+        ? row.strictConfluence!.m5StreakFirstAppearedIst!
+        : null;
+      const barDet =
+        !posDet && !m5Det ? this.findEarliestBreakoutBarIst(row.symbol, sessionIso, row.side) : null;
+      const canonicalDet = posDet ?? m5Det ?? (isValidDetIst(barDet) ? barDet : null);
+
+      row.firstDetectedAtIst = canonicalDet;
+      if (canonicalDet) {
+        if (row.positionalPriority && isValidDetIst(row.positionalPriority.detectedAtIst)) {
+          row.positionalPriority.detectedAtIst = canonicalDet;
+        }
+        if (row.strictConfluence && row.strictConfluence.m5StreakFirstAppearedIst) {
+          row.strictConfluence.m5StreakFirstAppearedIst = canonicalDet;
+        }
+      }
     }
 
     if (realPriceCount >= 120) {
@@ -4368,41 +5476,49 @@ export class FnoMarketEngine {
       if (bHp !== aHp) return bHp - aHp;
 
       if (aHp === 1 && bHp === 1) {
-        // 7/7 Full Alignment is ALWAYS the Top Highest Priority!
+        // 1) 7/7 Full Alignment is ALWAYS Top Priority
         const aSeven = pa.sevenConditionScore === 7 ? 1 : 0;
         const bSeven = pb.sevenConditionScore === 7 ? 1 : 0;
         if (bSeven !== aSeven) return bSeven - aSeven;
 
-        const aLiveQual =
-          pa.optionAbovePivotR1 &&
-          (pa.sevenConditionScore === 7 ||
-            (pa.totalScore >= 70 &&
-              (pa.pivotBreakoutZone === 'ABOVE_R3' ||
-                pa.pivotBreakoutZone === 'ABOVE_R2' ||
-                pa.pivotBreakoutZone === 'BELOW_S3' ||
-                pa.pivotBreakoutZone === 'BELOW_S2')))
-            ? 1
-            : 0;
-        const bLiveQual =
-          pb.optionAbovePivotR1 &&
-          (pb.sevenConditionScore === 7 ||
-            (pb.totalScore >= 70 &&
-              (pb.pivotBreakoutZone === 'ABOVE_R3' ||
-                pb.pivotBreakoutZone === 'ABOVE_R2' ||
-                pb.pivotBreakoutZone === 'BELOW_S3' ||
-                pb.pivotBreakoutZone === 'BELOW_S2')))
-            ? 1
-            : 0;
-        if (bLiveQual !== aLiveQual) return bLiveQual - aLiveQual;
-        // Anchor by session peakScore, then R3/S3 + Opt>R3 extreme, then live score, then earliest HP lock
-        if (pb.peakScore !== pa.peakScore) return pb.peakScore - pa.peakScore;
-        const aExt =
-          (pa.pivotBreakoutZone === 'ABOVE_R3' || pa.pivotBreakoutZone === 'BELOW_S3' ? 1 : 0) +
-          (pa.optionPivotZone === 'OPT_ABOVE_R3' ? 1 : 0);
-        const bExt =
-          (pb.pivotBreakoutZone === 'ABOVE_R3' || pb.pivotBreakoutZone === 'BELOW_S3' ? 1 : 0) +
-          (pb.optionPivotZone === 'OPT_ABOVE_R3' ? 1 : 0);
-        if (bExt !== aExt) return bExt - aExt;
+        // 2) Explosive High-Conviction Leaders (R3/S3 + Opt>R2 with RVOL>=2x & move>=2.5%, OR Score>=80 & move>=2.5%)
+        // Ensures leaders like MCX (+3.56%, Score 87), UNOMINDA (+3.62%, 5.6x RVOL, R3+OptR3), FORTIS, CROMPTON, BIOCON rank at the top!
+        const isExplosiveLeader = (row: StockAnalyticsRow, p: PositionalPrioritySignal): number => {
+          const absChg = Math.abs(row.liveChangePct);
+          const r3 = p.pivotBreakoutZone === 'ABOVE_R3' || p.pivotBreakoutZone === 'BELOW_S3';
+          const optR2Plus =
+            p.optionPivotZone === 'OPT_ABOVE_R3' || p.optionPivotZone === 'OPT_ABOVE_R2';
+          if (r3 && optR2Plus && (row.rvolTm20 ?? 0) >= 2.0 && absChg >= 2.5) return 2;
+          if (p.totalScore >= 80 && absChg >= 2.5) return 2;
+          if ((r3 && optR2Plus && absChg >= 2.0) || (p.totalScore >= 76 && absChg >= 2.0)) return 1;
+          return 0;
+        };
+        const aExp = isExplosiveLeader(a, pa);
+        const bExp = isExplosiveLeader(b, pb);
+        if (bExp !== aExp) return bExp - aExp;
+
+        // 3) Conviction Composite: totalScore + R3/S3 + Opt>R3 + High RVOL + 5m 6/7/8 candle momentum
+        const convictionScore = (row: StockAnalyticsRow, p: PositionalPrioritySignal): number => {
+          let c = p.totalScore + Math.min(8, Math.max(0, p.peakScore - p.totalScore) * 0.4);
+          if (p.pivotBreakoutZone === 'ABOVE_R3' || p.pivotBreakoutZone === 'BELOW_S3') c += 7;
+          else if (p.pivotBreakoutZone === 'ABOVE_R2' || p.pivotBreakoutZone === 'BELOW_S2') c += 3;
+          if (p.optionPivotZone === 'OPT_ABOVE_R3') c += 6;
+          else if (p.optionPivotZone === 'OPT_ABOVE_R2') c += 3;
+          const rvol = row.rvolTm20 ?? 0;
+          if (rvol >= 4.0) c += 8;
+          else if (rvol >= 2.0) c += 5;
+          else if (rvol >= 1.2) c += 2;
+          if ((row.strictConfluence?.m5StreakPeakCount ?? 0) >= 8) c += 4;
+          else if ((row.strictConfluence?.m5StreakPeakCount ?? 0) >= 6) c += 2;
+          if (row.swingCoil?.triggeredLive && row.swingCoil.side === row.side) {
+            c += row.swingCoil.tier === 'READY_4_OF_4' ? 6 : 3.5;
+          }
+          return c;
+        };
+        const aConv = convictionScore(a, pa);
+        const bConv = convictionScore(b, pb);
+        if (Math.abs(bConv - aConv) > 0.25) return bConv - aConv;
+
         if (pb.totalScore !== pa.totalScore) return pb.totalScore - pa.totalScore;
         const ta = pa.highPriorityAtMs ?? pa.above70AtMs ?? pa.detectedAtMs ?? Number.MAX_SAFE_INTEGER;
         const tb = pb.highPriorityAtMs ?? pb.above70AtMs ?? pb.detectedAtMs ?? Number.MAX_SAFE_INTEGER;
@@ -4424,10 +5540,10 @@ export class FnoMarketEngine {
       return b.activityScore - a.activityScore;
     });
 
-    // Cap HIGH_PRIORITY to Top 12 highest-conviction setups and STRENGTHENING to Top 15
-    // runners-up so broad index rally days never flood IMP Positional with 60-120 noisy stocks.
-    const MAX_HIGH_PRIORITY = 12;
-    const MAX_STRENGTHENING = 15;
+    // Cap HIGH_PRIORITY to Top 6 elite institutional movers (₹10k–₹40k 1-lot capacity)
+    // and STRENGTHENING to Top 6 runners-up so IMP Positional stays razor-sharp.
+    const MAX_HIGH_PRIORITY = 6;
+    const MAX_STRENGTHENING = 6;
     let hpAssigned = 0;
     let strAssigned = 0;
 
@@ -4451,10 +5567,622 @@ export class FnoMarketEngine {
           pp.tierLabel = 'WATCH';
         }
       }
-      pp.isTopTwo = isActive && rank <= 2 && pp.optionAbovePivotR1 && pp.totalScore >= 60;
-      // Gold highlight strictly for Top-12 HIGH_PRIORITY elite setups
+      pp.isTopTwo = isActive && rank <= 2 && pp.optionAbovePivotR1 && pp.totalScore >= 65;
+      // Gold highlight strictly for Top-6 HIGH_PRIORITY elite setups
       pp.isGoldHighlight = isActive && pp.tier === 'HIGH_PRIORITY';
+
+      // Sync live GOLD & score metadata back onto swingCoil badge
+      if (row.swingCoil) {
+        row.swingCoil.isGoldNow = pp.isGoldHighlight;
+        row.swingCoil.goldRank = pp.isGoldHighlight ? pp.rank : null;
+        row.swingCoil.positionalScore = pp.totalScore;
+        row.swingCoil.optionAboveR1 =
+          row.side === row.swingCoil.side && Boolean(pp.optionAbovePivotR1);
+      }
     });
+  }
+
+  private attachSwingCoils(rows: StockAnalyticsRow[]): void {
+    const nowMs = Date.now();
+    for (const row of rows) {
+      const st = this.states.get(row.symbol);
+      if (!st || st.dailyBars.length < 30) {
+        row.swingCoil = null;
+        continue;
+      }
+      const coil = swingCoilEngine.evaluateLiveSignalForStock(
+        row.symbol,
+        row.sector,
+        st.dailyBars,
+        row,
+        nowMs
+      );
+      // Only attach same-side active/triggered coils to row badges & IMP Positional cards
+      row.swingCoil =
+        coil && coil.side === row.side && coil.liveStatus !== 'FAILED' ? coil : null;
+    }
+  }
+
+  private getDailyBarsWithLatestSession(st: InternalStockState): CandleBar[] {
+    const base = this.getDailyBarsWithLiveToday(st);
+    if (base.length === 0) return base;
+    const last = base[base.length - 1];
+    // If Yahoo/NSE daily history still ends at st.prevClose (e.g. post-close or after midnight IST
+    // before the next 9:08 AM open), append the completed/live session candle so tomorrow's
+    // Next Session Watchlist evaluates on the newest close rather than repeating yesterday's list.
+    const matchesPrevClose =
+      st.prevClose > 0 && Math.abs(last.close - st.prevClose) / st.prevClose <= 0.005;
+    const hasSessionActivity =
+      Math.abs(st.ltp - st.prevClose) > 0.001 ||
+      st.cashShares > 0 ||
+      Math.abs(st.dayHigh - st.dayLow) > 0.01;
+    if (matchesPrevClose && hasSessionActivity) {
+      const nextDate = new Date(last.ts + 19800 * 1000);
+      do {
+        nextDate.setUTCDate(nextDate.getUTCDate() + 1);
+      } while (nextDate.getUTCDay() === 0 || nextDate.getUTCDay() === 6);
+      const nextIso = nextDate.toISOString().slice(0, 10);
+      const nextOpenTs = Date.UTC(
+        nextDate.getUTCFullYear(),
+        nextDate.getUTCMonth(),
+        nextDate.getUTCDate(),
+        3,
+        45,
+        0
+      );
+      base.push({
+        time: nextIso.slice(5),
+        ts: nextOpenTs,
+        open: Number(st.openPrice.toFixed(2)),
+        high: Number(Math.max(st.openPrice, st.dayHigh, st.ltp).toFixed(2)),
+        low: Number(Math.min(st.openPrice, st.dayLow, st.ltp).toFixed(2)),
+        close: Number(st.ltp.toFixed(2)),
+        volume: Math.max(1, st.cashShares),
+      });
+    }
+    return base;
+  }
+
+  private buildSwingCoilInputs(): SwingCoilInputStock[] {
+    const snap = this.lastSnapshot ?? this.getSnapshot();
+    const hasReal = (snap.realPriceCount ?? 0) > 0;
+    const inputs: SwingCoilInputStock[] = [];
+    for (const row of snap.stocks) {
+      if (hasReal && !row.isLiveSynced) continue;
+      const st = this.states.get(row.symbol);
+      if (!st || st.dailyBars.length < 30) continue;
+      inputs.push({
+        symbol: row.symbol,
+        sector: row.sector,
+        dailyBars: st.dailyBars,
+        dailyBarsWithToday: this.getDailyBarsWithLatestSession(st),
+        row,
+      });
+    }
+    return inputs;
+  }
+
+  public getSwingCoilWatchlist(): SwingCoilWatchlistResponse {
+    return swingCoilEngine.buildWatchlistResponse(this.buildSwingCoilInputs());
+  }
+
+  public exportSwingCoilCsv(scope: 'today' | 'tomorrow' = 'today'): {
+    filename: string;
+    csv: string;
+  } {
+    return swingCoilEngine.exportCsv(this.buildSwingCoilInputs(), scope);
+  }
+
+  private parseIstToMinutes(timeIst: string): number {
+    const parts = timeIst.split(':');
+    const hh = Number(parts[0] ?? 0) || 0;
+    const mm = Number(parts[1] ?? 0) || 0;
+    return hh * 60 + mm;
+  }
+
+  private loadSectorRotationFromDisk(sessionDateIso: string): SectorRankChangeEvent[] {
+    try {
+      const fp = path.join(this.sectorRotationDir, `${sessionDateIso}.json`);
+      if (!fs.existsSync(fp)) return [];
+      const raw = JSON.parse(fs.readFileSync(fp, 'utf8'));
+      if (!Array.isArray(raw)) return [];
+      return raw.filter(
+        (e): e is SectorRankChangeEvent =>
+          Boolean(e && typeof e.toSector === 'string' && typeof e.timeIst === 'string' && (e.side === 'CE' || e.side === 'PE'))
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  private persistSectorRotationToDisk(sessionDateIso: string) {
+    try {
+      fs.mkdirSync(this.sectorRotationDir, { recursive: true });
+      const fp = path.join(this.sectorRotationDir, `${sessionDateIso}.json`);
+      fs.writeFileSync(fp, JSON.stringify(this.sectorRotationLog, null, 2), 'utf8');
+    } catch {
+      // Ignore disk persistence errors in read-only environments
+    }
+  }
+
+  /**
+   * Reconstruct exact intraday Sector #1 takeover timestamps from real 5-minute constituent bars
+   * for the latest trading session, strictly separated into CE #1 changes and PE #1 changes.
+   */
+  private reconstructSectorRotationFrom5m(sessionDateIso: string): {
+    events: SectorRankChangeEvent[];
+    top3At: Map<string, string>;
+    latestBarMin: number;
+  } {
+    const membersByIdx = new Map<string, InternalStockState[]>();
+    const tsSet = new Set<number>();
+    let latestBarMin = 15 * 60 + 25;
+
+    for (const st of this.states.values()) {
+      const idx = st.meta.sectorIndex;
+      if (!idx || !st.isLiveSynced || !st.hasRealIntradayBars || st.bars5m.length < 5) continue;
+      if (!membersByIdx.has(idx)) membersByIdx.set(idx, []);
+      membersByIdx.get(idx)!.push(st);
+      for (const b of st.bars5m) {
+        const dIso = new Date(b.ts + 19800 * 1000).toISOString().slice(0, 10);
+        if (dIso === sessionDateIso) {
+          tsSet.add(b.ts);
+        }
+      }
+    }
+
+    const sortedTs = Array.from(tsSet).sort((a, b) => a - b);
+    if (sortedTs.length === 0) {
+      return { events: [], top3At: new Map(), latestBarMin };
+    }
+
+    const lastIst = new Date(sortedTs[sortedTs.length - 1] + 19800 * 1000).toISOString().slice(11, 19);
+    latestBarMin = this.parseIstToMinutes(lastIst);
+
+    // Pre-index each stock's session 5m bars by timestamp for O(1) lookup
+    const barByStockTs = new Map<string, Map<number, CandleBar>>();
+    const firstOpenByStock = new Map<string, number>();
+    for (const members of membersByIdx.values()) {
+      for (const st of members) {
+        const m = new Map<number, CandleBar>();
+        for (const b of st.bars5m) {
+          const dIso = new Date(b.ts + 19800 * 1000).toISOString().slice(0, 10);
+          if (dIso !== sessionDateIso) continue;
+          m.set(b.ts, b);
+          if (!firstOpenByStock.has(st.meta.symbol)) {
+            firstOpenByStock.set(st.meta.symbol, b.open);
+          }
+        }
+        barByStockTs.set(st.meta.symbol, m);
+      }
+    }
+
+    // Track last seen close per stock as we step chronologically through every 5m bar
+    const lastPriceByStock = new Map<string, number>();
+    const priceHistoryByStock = new Map<string, number[]>(); // last ~6 closes for 15m/30m momentum
+    const events: SectorRankChangeEvent[] = [];
+    const top3At = new Map<string, string>();
+    let curCeLeader: string | null = null;
+    let curPeLeader: string | null = null;
+
+    for (let ti = 0; ti < sortedTs.length; ti++) {
+      const ts = sortedTs[ti];
+      const timeIst = new Date(ts + 19800 * 1000).toISOString().slice(11, 19);
+
+      // Update each stock's price at timestamp ts
+      for (const [sym, m] of barByStockTs.entries()) {
+        const bar = m.get(ts);
+        if (bar) {
+          lastPriceByStock.set(sym, bar.close);
+        }
+        const curP = lastPriceByStock.get(sym);
+        if (curP !== undefined) {
+          let hist = priceHistoryByStock.get(sym);
+          if (!hist) {
+            hist = [];
+            priceHistoryByStock.set(sym, hist);
+          }
+          hist.push(curP);
+          if (hist.length > 7) hist.shift();
+        }
+      }
+
+      const ceCand: Array<{ idx: string; score: number; avgPct: number; postOpen: number }> = [];
+      const peCand: Array<{ idx: string; score: number; avgPct: number; postOpen: number }> = [];
+
+      for (const [idx, members] of membersByIdx.entries()) {
+        let pctSum = 0;
+        let gapSum = 0;
+        let m15Sum = 0;
+        let m15Cnt = 0;
+        let ceCnt = 0;
+        let peCnt = 0;
+        let validCnt = 0;
+
+        for (const st of members) {
+          const p = lastPriceByStock.get(st.meta.symbol);
+          const prevC = st.prevClose;
+          if (p === undefined || !prevC || prevC <= 0) continue;
+          const openP = firstOpenByStock.get(st.meta.symbol) ?? st.openPrice ?? prevC;
+          const pct = ((p - prevC) / prevC) * 100;
+          const gap = ((openP - prevC) / prevC) * 100;
+          pctSum += pct;
+          gapSum += gap;
+          validCnt += 1;
+          if (pct > 0.005) ceCnt += 1;
+          else if (pct < -0.005) peCnt += 1;
+
+          const hist = priceHistoryByStock.get(st.meta.symbol);
+          if (hist && hist.length >= 2) {
+            const ref = hist[Math.max(0, hist.length - 4)];
+            if (ref > 0) {
+              m15Sum += ((p - ref) / ref) * 100;
+              m15Cnt += 1;
+            }
+          }
+        }
+
+        if (validCnt === 0) continue;
+        const avgPct = pctSum / validCnt;
+        const avgGap = gapSum / validCnt;
+        const postOpen = avgPct - avgGap;
+        const m15 = m15Cnt > 0 ? m15Sum / m15Cnt : 0;
+        const side: Side =
+          avgPct > 0.005
+            ? 'CE'
+            : avgPct < -0.005
+            ? 'PE'
+            : m15 > 0.01
+            ? 'CE'
+            : m15 < -0.01
+            ? 'PE'
+            : ceCnt >= peCnt
+            ? 'CE'
+            : 'PE';
+
+        if (side === 'CE') {
+          const score =
+            avgPct * 3.0 +
+            postOpen * 1.8 +
+            m15 * 2.0 +
+            (ceCnt / validCnt) * 1.4 +
+            (ceCnt > 0 ? 0.5 : 0);
+          ceCand.push({ idx, score, avgPct, postOpen });
+        } else {
+          const score =
+            -avgPct * 3.0 +
+            -postOpen * 1.8 +
+            -m15 * 2.0 +
+            (peCnt / validCnt) * 1.4 +
+            (peCnt > 0 ? 0.5 : 0);
+          peCand.push({ idx, score, avgPct, postOpen });
+        }
+      }
+
+      ceCand.sort((a, b) => b.score - a.score);
+      peCand.sort((a, b) => b.score - a.score);
+
+      for (let r = 0; r < Math.min(3, ceCand.length); r++) {
+        const key = `CE:${ceCand[r].idx}`;
+        if (!top3At.has(key)) top3At.set(key, timeIst);
+      }
+      for (let r = 0; r < Math.min(3, peCand.length); r++) {
+        const key = `PE:${peCand[r].idx}`;
+        if (!top3At.has(key)) top3At.set(key, timeIst);
+      }
+
+      // Record CE #1 transition (with tiny 0.12 score hysteresis after open to avoid noisy ping-pong)
+      if (ceCand.length > 0) {
+        const top = ceCand[0];
+        const prevEntry = curCeLeader ? ceCand.find((c) => c.idx === curCeLeader) : null;
+        const clearlyOvertook =
+          curCeLeader === null ||
+          !prevEntry ||
+          top.score - prevEntry.score >= 0.12 ||
+          ti === sortedTs.length - 1;
+        if (top.idx !== curCeLeader && clearlyOvertook) {
+          events.push({
+            id: `SEC-CE-${sessionDateIso}-${timeIst}-${top.idx}`,
+            sessionDateIso,
+            side: 'CE',
+            timeIst,
+            fromSector: curCeLeader,
+            toSector: top.idx,
+            pctChange: Number(top.avgPct.toFixed(2)),
+            postOpenMovePct: Number(top.postOpen.toFixed(2)),
+            source: 'INTRADAY_5M',
+          });
+          curCeLeader = top.idx;
+        }
+      }
+
+      // Record PE #1 transition
+      if (peCand.length > 0) {
+        const top = peCand[0];
+        const prevEntry = curPeLeader ? peCand.find((c) => c.idx === curPeLeader) : null;
+        const clearlyOvertook =
+          curPeLeader === null ||
+          !prevEntry ||
+          top.score - prevEntry.score >= 0.12 ||
+          ti === sortedTs.length - 1;
+        if (top.idx !== curPeLeader && clearlyOvertook) {
+          events.push({
+            id: `SEC-PE-${sessionDateIso}-${timeIst}-${top.idx}`,
+            sessionDateIso,
+            side: 'PE',
+            timeIst,
+            fromSector: curPeLeader,
+            toSector: top.idx,
+            pctChange: Number(top.avgPct.toFixed(2)),
+            postOpenMovePct: Number(top.postOpen.toFixed(2)),
+            source: 'INTRADAY_5M',
+          });
+          curPeLeader = top.idx;
+        }
+      }
+    }
+
+    return { events, top3At, latestBarMin };
+  }
+
+  private syncSectorRotationTimestamps(
+    ceSectors: SectorIndexSummary[],
+    peSectors: SectorIndexSummary[],
+    nowIst: string
+  ) {
+    const nowMs = Date.now();
+    const todayIso = new Date(nowMs + 19800 * 1000).toISOString().slice(0, 10);
+    const nowIstMin = this.parseIstToMinutes(nowIst);
+
+    // Determine latest real intraday session date & hydrated count
+    let latestSessionIso = '';
+    let hydratedCount = 0;
+    for (const st of this.states.values()) {
+      if (st.isLiveSynced && st.hasRealIntradayBars && st.bars5m.length >= 5) {
+        hydratedCount += 1;
+        const dIso = new Date(st.bars5m[st.bars5m.length - 1].ts + 19800 * 1000)
+          .toISOString()
+          .slice(0, 10);
+        if (dIso > latestSessionIso) latestSessionIso = dIso;
+      }
+    }
+    const activeSessionIso = latestSessionIso || todayIso;
+    const isLiveMarketNow =
+      activeSessionIso === todayIso &&
+      nowIstMin >= 9 * 60 + 8 &&
+      nowIstMin <= 15 * 60 + 35;
+
+    // Reset if trading session date rolled over
+    if (this.sectorRotationSessionDate !== activeSessionIso) {
+      this.sectorRotationSessionDate = activeSessionIso;
+      this.sectorRotationBootstrappedKey = '';
+      this.sectorTop3EnteredAt.clear();
+      this.sectorRotationLog = this.loadSectorRotationFromDisk(activeSessionIso);
+    }
+
+    // Bootstrap / refresh intraday 5m timeline once real 5m bars hydrate across the universe
+    const bucket = hydratedCount >= 160 ? 'FULL' : hydratedCount >= 40 ? 'PARTIAL' : 'NONE';
+    const bootKey = `${activeSessionIso}:${bucket}`;
+    let refEndMin = isLiveMarketNow ? nowIstMin : 15 * 60 + 25;
+
+    if (bucket !== 'NONE' && this.sectorRotationBootstrappedKey !== bootKey) {
+      const recon = this.reconstructSectorRotationFrom5m(activeSessionIso);
+      refEndMin = isLiveMarketNow ? nowIstMin : recon.latestBarMin;
+      if (recon.events.length > 0) {
+        // Preserve any exact LIVE second-level events recorded later than the last 5m bar
+        const liveEvents = this.sectorRotationLog.filter(
+          (e) => e.sessionDateIso === activeSessionIso && e.source === 'LIVE'
+        );
+        const lastReconTime = recon.events[recon.events.length - 1]?.timeIst ?? '00:00:00';
+        const newerLive = liveEvents.filter((e) => e.timeIst > lastReconTime);
+        this.sectorRotationLog = [...recon.events, ...newerLive];
+        for (const [k, v] of recon.top3At.entries()) {
+          this.sectorTop3EnteredAt.set(k, v);
+        }
+        this.sectorRotationBootstrappedKey = bootKey;
+        this.persistSectorRotationToDisk(activeSessionIso);
+      }
+    }
+
+    // Record live Rank-1 takeovers in real time (and align final Rank-1 if current leader differs)
+    let logChanged = false;
+    const recordSideLeader = (side: Side, list: SectorIndexSummary[]) => {
+      const leader = list[0];
+      if (!leader) return;
+      for (const s of list.slice(0, 3)) {
+        const k = `${side}:${s.indexName}`;
+        if (!this.sectorTop3EnteredAt.has(k)) {
+          this.sectorTop3EnteredAt.set(k, isLiveMarketNow ? nowIst : '09:15:00');
+        }
+      }
+
+      const sideEvents = this.sectorRotationLog.filter((e) => e.side === side);
+      const lastEv = sideEvents[sideEvents.length - 1] ?? null;
+
+      if (!lastEv) {
+        this.sectorRotationLog.push({
+          id: `SEC-${side}-${activeSessionIso}-${nowIst}-${leader.indexName}`,
+          sessionDateIso: activeSessionIso,
+          side,
+          timeIst: isLiveMarketNow ? nowIst : '09:15:00',
+          fromSector: null,
+          toSector: leader.indexName,
+          pctChange: leader.pctChange,
+          postOpenMovePct: leader.postOpenMovePct,
+          source: isLiveMarketNow ? 'LIVE' : 'INTRADAY_5M',
+        });
+        logChanged = true;
+      } else if (lastEv.toSector !== leader.indexName) {
+        this.sectorRotationLog.push({
+          id: `SEC-${side}-${activeSessionIso}-${nowIst}-${leader.indexName}`,
+          sessionDateIso: activeSessionIso,
+          side,
+          timeIst: isLiveMarketNow ? nowIst : '15:25:00',
+          fromSector: lastEv.toSector,
+          toSector: leader.indexName,
+          pctChange: leader.pctChange,
+          postOpenMovePct: leader.postOpenMovePct,
+          source: isLiveMarketNow ? 'LIVE' : 'INTRADAY_5M',
+        });
+        logChanged = true;
+      }
+    };
+
+    recordSideLeader('CE', ceSectors);
+    recordSideLeader('PE', peSectors);
+    if (logChanged) {
+      this.persistSectorRotationToDisk(activeSessionIso);
+    }
+
+    // Hydrate Rank-1 timestamps, freshness, and Top-3 arrival times onto every SectorIndexSummary
+    const hydrateSide = (side: Side, list: SectorIndexSummary[]) => {
+      const sideEvents = this.sectorRotationLog.filter((e) => e.side === side);
+      const latestEv = sideEvents[sideEvents.length - 1] ?? null;
+      for (const sec of list) {
+        sec.enteredTop3AtIst = this.sectorTop3EnteredAt.get(`${side}:${sec.indexName}`) ?? null;
+        const isRank1 = (side === 'CE' ? sec.ceRank : sec.peRank) === 1;
+        if (isRank1 && latestEv && latestEv.toSector === sec.indexName) {
+          sec.becameRank1AtIst = latestEv.timeIst;
+          sec.dethronedSector = latestEv.fromSector;
+          const evMin = this.parseIstToMinutes(latestEv.timeIst);
+          const dur = Math.max(0, refEndMin - evMin);
+          sec.rank1DurationMin = dur;
+          sec.isFreshRank1 =
+            latestEv.fromSector !== null &&
+            (isLiveMarketNow ? dur <= 45 : evMin >= 9 * 60 + 30);
+        } else {
+          sec.becameRank1AtIst = null;
+          sec.dethronedSector = null;
+          sec.rank1DurationMin = null;
+          sec.isFreshRank1 = false;
+        }
+      }
+    };
+
+    hydrateSide('CE', ceSectors);
+    hydrateSide('PE', peSectors);
+  }
+
+  private getBarsForThreeVol(st: InternalStockState, tf: ThreeVolTimeframe): CandleBar[] {
+    if (tf === '5m') return st.bars5m;
+    if (tf === '15m') return st.bars15m;
+    if (tf === '1h') return st.hourlyBars;
+    return this.getDailyBarsWithLatestSession(st);
+  }
+
+  private buildThreeVolInputs(tf: ThreeVolTimeframe): ThreeVolStockInput[] {
+    const snap = this.lastSnapshot ?? this.getSnapshot();
+    const hasReal = (snap.realPriceCount ?? 0) > 0;
+    const inputs: ThreeVolStockInput[] = [];
+    for (const row of snap.stocks) {
+      if (hasReal && !row.isLiveSynced) continue;
+      const st = this.states.get(row.symbol);
+      if (!st) continue;
+      const bars = this.getBarsForThreeVol(st, tf);
+      if (bars.length < 15) continue;
+      inputs.push({
+        symbol: row.symbol,
+        sector: row.sector,
+        tier: row.tier,
+        ltp: row.ltp,
+        liveChangePct: row.liveChangePct,
+        dayVolume: row.cashShares,
+        bars,
+      });
+    }
+    return inputs;
+  }
+
+  public getThreeVolScan(cfg: {
+    timeframe?: ThreeVolTimeframe;
+    timeMode?: ThreeVolTimeMode;
+    timeLength?: number;
+    avgLength?: number;
+    kdeThresholdPct?: number;
+    thresholdEnabled?: boolean;
+    adjustRealtime?: boolean;
+  } = {}): ThreeVolScannerResponse {
+    const timeframe: ThreeVolTimeframe =
+      cfg.timeframe === '5m' || cfg.timeframe === '15m' || cfg.timeframe === '1h' || cfg.timeframe === '1D'
+        ? cfg.timeframe
+        : '15m';
+    const fullCfg: ThreeVolConfig = {
+      timeframe,
+      timeMode: cfg.timeMode === 'Regular' ? 'Regular' : 'Cumulative',
+      timeLength: cfg.timeLength ?? 10,
+      avgLength: cfg.avgLength ?? 30,
+      kdeThresholdPct: cfg.kdeThresholdPct ?? 70,
+      thresholdEnabled: Boolean(cfg.thresholdEnabled),
+      adjustRealtime: cfg.adjustRealtime !== undefined ? Boolean(cfg.adjustRealtime) : true,
+    };
+    return threeVolEngine.scanUniverse(this.buildThreeVolInputs(timeframe), fullCfg);
+  }
+
+  public getThreeVolSeries(
+    symbol: string,
+    cfg: {
+      timeframe?: ThreeVolTimeframe;
+      timeMode?: ThreeVolTimeMode;
+      timeLength?: number;
+      avgLength?: number;
+      kdeThresholdPct?: number;
+      thresholdEnabled?: boolean;
+      adjustRealtime?: boolean;
+    } = {}
+  ): ThreeVolSeriesResponse | null {
+    const sym = symbol.trim().toUpperCase();
+    const st = this.states.get(sym);
+    if (!st) return null;
+    const snap = this.lastSnapshot ?? this.getSnapshot();
+    const row = snap.stocks.find((s) => s.symbol === sym);
+    const timeframe: ThreeVolTimeframe =
+      cfg.timeframe === '5m' || cfg.timeframe === '15m' || cfg.timeframe === '1h' || cfg.timeframe === '1D'
+        ? cfg.timeframe
+        : '15m';
+    const bars = this.getBarsForThreeVol(st, timeframe);
+    const input: ThreeVolStockInput = {
+      symbol: sym,
+      sector: st.meta.sector,
+      tier: st.meta.tier,
+      ltp: row?.ltp ?? st.ltp,
+      liveChangePct: row?.liveChangePct ?? 0,
+      dayVolume: row?.cashShares ?? st.cashShares,
+      bars,
+    };
+    const fullCfg: ThreeVolConfig = {
+      timeframe,
+      timeMode: cfg.timeMode === 'Regular' ? 'Regular' : 'Cumulative',
+      timeLength: cfg.timeLength ?? 10,
+      avgLength: cfg.avgLength ?? 30,
+      kdeThresholdPct: cfg.kdeThresholdPct ?? 70,
+      thresholdEnabled: Boolean(cfg.thresholdEnabled),
+      adjustRealtime: cfg.adjustRealtime !== undefined ? Boolean(cfg.adjustRealtime) : true,
+    };
+    return threeVolEngine.getSeriesForSymbol(input, fullCfg);
+  }
+
+  public exportThreeVolCsv(cfg: {
+    timeframe?: ThreeVolTimeframe;
+    timeMode?: ThreeVolTimeMode;
+    timeLength?: number;
+    avgLength?: number;
+    kdeThresholdPct?: number;
+    thresholdEnabled?: boolean;
+  } = {}): { filename: string; csv: string } {
+    const timeframe: ThreeVolTimeframe =
+      cfg.timeframe === '5m' || cfg.timeframe === '15m' || cfg.timeframe === '1h' || cfg.timeframe === '1D'
+        ? cfg.timeframe
+        : '15m';
+    const fullCfg: ThreeVolConfig = {
+      timeframe,
+      timeMode: cfg.timeMode === 'Regular' ? 'Regular' : 'Cumulative',
+      timeLength: cfg.timeLength ?? 10,
+      avgLength: cfg.avgLength ?? 30,
+      kdeThresholdPct: cfg.kdeThresholdPct ?? 70,
+      thresholdEnabled: Boolean(cfg.thresholdEnabled),
+      adjustRealtime: true,
+    };
+    return threeVolEngine.exportCsv(this.buildThreeVolInputs(timeframe), fullCfg);
   }
 
   private buildSessionTimeframeInfo(
@@ -4576,11 +6304,11 @@ export class FnoMarketEngine {
     }
 
     if (preserveSameSessionOnly) {
-      // Only open a new intraday bucket during NSE regular hours (09:15–15:30 IST, Mon–Fri)
+      // Open intraday bucket during NSE pre-open equilibrium (09:08–09:15) & regular hours (09:15–15:30 IST, Mon–Fri)
       const ist = new Date(nowMs + 19800 * 1000);
       const day = ist.getUTCDay();
       const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
-      const isMarketOpen = day >= 1 && day <= 5 && mins >= 9 * 60 + 15 && mins <= 15 * 60 + 30;
+      const isMarketOpen = day >= 1 && day <= 5 && mins >= 9 * 60 + 8 && mins <= 15 * 60 + 30;
       if (!isMarketOpen) {
         last.high = Number(Math.max(last.high, price).toFixed(2));
         last.low = Number(Math.min(last.low, price).toFixed(2));
@@ -4629,7 +6357,7 @@ export class FnoMarketEngine {
     const ist = new Date(nowMs + 19800 * 1000);
     const day = ist.getUTCDay();
     const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
-    const isTradingDayAfterOpen = day >= 1 && day <= 5 && mins >= 9 * 60 + 15;
+    const isTradingDayAfterOpen = day >= 1 && day <= 5 && mins >= 9 * 60 + 8;
     const todayIso = this.getIstDateKey(nowMs);
     const last = base[base.length - 1];
     const lastIso = this.getIstDateKey(last.ts);
@@ -6131,134 +7859,170 @@ export class FnoMarketEngine {
     }
   }
 
-  private async syncIntraday15mBars(symbols: string[]): Promise<void> {
-    const batchSize = 24;
-    for (let i = 0; i < symbols.length; i += batchSize) {
-      const batch = symbols.slice(i, i + batchSize);
-      await Promise.all(
-        batch.map(async (sym) => {
-          const st = this.states.get(sym);
-          if (!st) return;
-          try {
-            const fetchChart = async (range: string, interval: string): Promise<CandleBar[]> => {
-              const ctrl = new AbortController();
-              const timer = setTimeout(() => ctrl.abort(), 5000);
-              const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
-                `${sym}.NS`
-              )}?range=${range}&interval=${interval}&includePrePost=true`;
-              const resp = await fetch(url, {
-                signal: ctrl.signal,
-                headers: { 'User-Agent': 'Mozilla/5.0' },
-              });
-              clearTimeout(timer);
-              if (!resp.ok) return [];
-              const json = (await resp.json()) as {
-                chart?: {
-                  result?: Array<{
-                    timestamp?: number[];
-                    indicators?: {
-                      quote?: Array<{
-                        open?: Array<number | null>;
-                        high?: Array<number | null>;
-                        low?: Array<number | null>;
-                        close?: Array<number | null>;
-                        volume?: Array<number | null>;
-                      }>;
-                    };
+  private async runConcurrencyPool<T>(
+    items: T[],
+    concurrency: number,
+    worker: (item: T) => Promise<void>
+  ): Promise<void> {
+    if (items.length === 0) return;
+    let cursor = 0;
+    const workerCount = Math.max(1, Math.min(concurrency, items.length));
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < items.length) {
+          const idx = cursor++;
+          await worker(items[idx]);
+        }
+      })
+    );
+  }
+
+  private async syncIntraday15mBars(symbols: string[], incrementalOnly = false): Promise<void> {
+    const concurrency = incrementalOnly ? 24 : 28;
+    const timeoutMs = incrementalOnly ? 3200 : 4500;
+    await this.runConcurrencyPool(symbols, concurrency, async (sym) => {
+      const st = this.states.get(sym);
+      if (!st) return;
+      try {
+        const fetchChart = async (range: string, interval: string): Promise<CandleBar[]> => {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+          const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
+            `${sym}.NS`
+          )}?range=${range}&interval=${interval}&includePrePost=true`;
+          const resp = await fetch(url, {
+            signal: ctrl.signal,
+            headers: { 'User-Agent': 'Mozilla/5.0' },
+          });
+          clearTimeout(timer);
+          if (!resp.ok) return [];
+          const json = (await resp.json()) as {
+            chart?: {
+              result?: Array<{
+                timestamp?: number[];
+                indicators?: {
+                  quote?: Array<{
+                    open?: Array<number | null>;
+                    high?: Array<number | null>;
+                    low?: Array<number | null>;
+                    close?: Array<number | null>;
+                    volume?: Array<number | null>;
                   }>;
                 };
-              };
-              const res = json?.chart?.result?.[0];
-              const ts = res?.timestamp ?? [];
-              const q = res?.indicators?.quote?.[0];
-              if (!q || ts.length < 10) return [];
-              const out: CandleBar[] = [];
-              for (let k = 0; k < ts.length; k++) {
-                const o = q.open?.[k];
-                const h = q.high?.[k];
-                const l = q.low?.[k];
-                const c = q.close?.[k];
-                const v = q.volume?.[k];
-                if (o == null || h == null || l == null || c == null) continue;
-                out.push({
-                  time: formatIstTime(new Date(ts[k] * 1000)).slice(0, 5),
-                  ts: ts[k] * 1000,
-                  open: Number(o.toFixed(2)),
-                  high: Number(h.toFixed(2)),
-                  low: Number(l.toFixed(2)),
-                  close: Number(c.toFixed(2)),
-                  volume: Math.max(0, Math.round(v ?? 0)),
-                });
-              }
-              return out;
+              }>;
             };
-
-            const [real1m, real60m] = await Promise.all([
-              fetchChart('5d', '1m'),
-              fetchChart('1mo', '60m'),
-            ]);
-            if (real1m.length >= 25) {
-              st.bars1m = real1m.slice(-780);
-              const real5m = this.aggregateBars(real1m, 300);
-              const real15m = this.aggregateBars(real1m, 900);
-              const recent1h = this.aggregateBars(real1m, 3600);
-              if (real5m.length >= 20) {
-                st.bars5m = real5m.slice(-375);
-                st.hasRealIntradayBars = true;
-              }
-              if (real15m.length >= 20) st.bars15m = real15m.slice(-200);
-              if (real60m.length >= 20) {
-                const cutoffTs = recent1h.length > 0 ? recent1h[0].ts : Number.MAX_SAFE_INTEGER;
-                const merged1h = [
-                  ...real60m.filter((b) => b.ts < cutoffTs),
-                  ...recent1h,
-                ];
-                st.hourlyBars = merged1h.slice(-180);
-              } else if (recent1h.length >= 8) {
-                st.hourlyBars = recent1h;
-              }
-              if (st.dailyBars.length >= 15) {
-                const { darkLevels, lightLevels, zglOverlayLevels } = computeDarkAndLightLevels(
-                  st.dailyBars,
-                  st.hourlyBars,
-                  st.bars15m
-                );
-                st.darkLevels = darkLevels;
-                st.lightLevels = lightLevels;
-                st.zglLevels = zglOverlayLevels;
-              }
-              return;
-            }
-
-            if (real60m.length >= 20) {
-              st.hourlyBars = real60m.slice(-180);
-              st.hasRealIntradayBars = true;
-            }
-            const real15m = await fetchChart('5d', '15m');
-            if (real15m.length >= 20) {
-              st.bars15m = real15m;
-              st.hasRealIntradayBars = true;
-              if (real60m.length < 20) {
-                const real1h = this.aggregateBars(real15m, 3600);
-                if (real1h.length >= 8) st.hourlyBars = real1h;
-              }
-            }
-            if (st.dailyBars.length >= 15) {
-              const { darkLevels, lightLevels, zglOverlayLevels } = computeDarkAndLightLevels(
-                st.dailyBars,
-                st.hourlyBars,
-                st.bars15m
-              );
-              st.darkLevels = darkLevels;
-              st.lightLevels = lightLevels;
-              st.zglLevels = zglOverlayLevels;
-            }
-          } catch {
-            // Keep existing intraday bars if request fails
+          };
+          const res = json?.chart?.result?.[0];
+          const ts = res?.timestamp ?? [];
+          const q = res?.indicators?.quote?.[0];
+          if (!q || ts.length < 5) return [];
+          const out: CandleBar[] = [];
+          for (let k = 0; k < ts.length; k++) {
+            const o = q.open?.[k];
+            const h = q.high?.[k];
+            const l = q.low?.[k];
+            const c = q.close?.[k];
+            const v = q.volume?.[k];
+            if (o == null || h == null || l == null || c == null) continue;
+            out.push({
+              time: formatIstTime(new Date(ts[k] * 1000)).slice(0, 5),
+              ts: ts[k] * 1000,
+              open: Number(o.toFixed(2)),
+              high: Number(h.toFixed(2)),
+              low: Number(l.toFixed(2)),
+              close: Number(c.toFixed(2)),
+              volume: Math.max(0, Math.round(v ?? 0)),
+            });
           }
-        })
-      );
-    }
+          return out;
+        };
+
+        if (incrementalOnly) {
+          // Fast live refresh: single lightweight 2d/1m call updates 1m, 5m, 15m, and latest 1h bars
+          const real1m = await fetchChart('2d', '1m');
+          if (real1m.length >= 10) {
+            const cutoff1m = real1m[0].ts;
+            st.bars1m = [...st.bars1m.filter((b) => b.ts < cutoff1m), ...real1m].slice(-780);
+            const real5m = this.aggregateBars(st.bars1m, 300);
+            const real15m = this.aggregateBars(st.bars1m, 900);
+            const recent1h = this.aggregateBars(st.bars1m, 3600);
+            if (real5m.length >= 10) {
+              st.bars5m = real5m.slice(-375);
+              st.hasRealIntradayBars = true;
+            }
+            if (real15m.length >= 10) st.bars15m = real15m.slice(-200);
+            if (recent1h.length >= 2) {
+              const cutoff1h = recent1h[0].ts;
+              st.hourlyBars = [
+                ...st.hourlyBars.filter((b) => b.ts < cutoff1h),
+                ...recent1h,
+              ].slice(-180);
+            }
+          }
+          return;
+        }
+
+        const [real1m, real60m] = await Promise.all([
+          fetchChart('5d', '1m'),
+          fetchChart('1mo', '60m'),
+        ]);
+        if (real1m.length >= 25) {
+          st.bars1m = real1m.slice(-780);
+          const real5m = this.aggregateBars(real1m, 300);
+          const real15m = this.aggregateBars(real1m, 900);
+          const recent1h = this.aggregateBars(real1m, 3600);
+          if (real5m.length >= 20) {
+            st.bars5m = real5m.slice(-375);
+            st.hasRealIntradayBars = true;
+          }
+          if (real15m.length >= 20) st.bars15m = real15m.slice(-200);
+          if (real60m.length >= 20) {
+            const cutoffTs = recent1h.length > 0 ? recent1h[0].ts : Number.MAX_SAFE_INTEGER;
+            const merged1h = [...real60m.filter((b) => b.ts < cutoffTs), ...recent1h];
+            st.hourlyBars = merged1h.slice(-180);
+          } else if (recent1h.length >= 8) {
+            st.hourlyBars = recent1h;
+          }
+          if (st.dailyBars.length >= 15) {
+            const { darkLevels, lightLevels, zglOverlayLevels } = computeDarkAndLightLevels(
+              st.dailyBars,
+              st.hourlyBars,
+              st.bars15m
+            );
+            st.darkLevels = darkLevels;
+            st.lightLevels = lightLevels;
+            st.zglLevels = zglOverlayLevels;
+          }
+          return;
+        }
+
+        if (real60m.length >= 20) {
+          st.hourlyBars = real60m.slice(-180);
+          st.hasRealIntradayBars = true;
+        }
+        const real15m = await fetchChart('5d', '15m');
+        if (real15m.length >= 20) {
+          st.bars15m = real15m;
+          st.hasRealIntradayBars = true;
+          if (real60m.length < 20) {
+            const real1h = this.aggregateBars(real15m, 3600);
+            if (real1h.length >= 8) st.hourlyBars = real1h;
+          }
+        }
+        if (st.dailyBars.length >= 15) {
+          const { darkLevels, lightLevels, zglOverlayLevels } = computeDarkAndLightLevels(
+            st.dailyBars,
+            st.hourlyBars,
+            st.bars15m
+          );
+          st.darkLevels = darkLevels;
+          st.lightLevels = lightLevels;
+          st.zglLevels = zglOverlayLevels;
+        }
+      } catch {
+        // Keep existing intraday bars if request fails
+      }
+    });
   }
 
   private async syncSymbolList(
@@ -6266,212 +8030,237 @@ export class FnoMarketEngine {
     range: '5d' | '3mo' | '1y' | '2y'
   ): Promise<number> {
     let updated = 0;
-    const batchSize = 24;
+    const concurrency = range === '5d' ? 36 : 32;
+    const timeoutMs = range === '5d' ? 3000 : 4000;
     const nowLabel = formatIstTime();
     const todayIso = new Date(Date.now() + 19800 * 1000).toISOString().slice(0, 10);
 
-    for (let i = 0; i < symbols.length; i += batchSize) {
-      const batch = symbols.slice(i, i + batchSize);
-      await Promise.all(
-        batch.map(async (sym) => {
-          const st = this.states.get(sym);
-          if (!st) return;
-          try {
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 4500);
-            const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
-              `${sym}.NS`
-            )}?range=${range}&interval=1d&includePrePost=true`;
-            const resp = await fetch(url, {
-              signal: controller.signal,
-              headers: { 'User-Agent': 'Mozilla/5.0' },
-            });
-            clearTimeout(timer);
-            if (!resp.ok) return;
-            const json = (await resp.json()) as {
-              chart?: {
-                result?: Array<{
-                  meta?: {
-                    regularMarketPrice?: number;
-                    regularMarketDayHigh?: number;
-                    regularMarketDayLow?: number;
-                    regularMarketVolume?: number;
-                    chartPreviousClose?: number;
-                  };
-                  timestamp?: number[];
-                  indicators?: {
-                    quote?: Array<{
-                      open?: Array<number | null>;
-                      high?: Array<number | null>;
-                      low?: Array<number | null>;
-                      close?: Array<number | null>;
-                      volume?: Array<number | null>;
-                    }>;
-                  };
+    await this.runConcurrencyPool(symbols, concurrency, async (sym) => {
+      const st = this.states.get(sym);
+      if (!st) return;
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
+          `${sym}.NS`
+        )}?range=${range}&interval=1d&includePrePost=true`;
+        const resp = await fetch(url, {
+          signal: controller.signal,
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+        });
+        clearTimeout(timer);
+        if (!resp.ok) return;
+        const json = (await resp.json()) as {
+          chart?: {
+            result?: Array<{
+              meta?: {
+                regularMarketPrice?: number;
+                regularMarketDayHigh?: number;
+                regularMarketDayLow?: number;
+                regularMarketVolume?: number;
+                regularMarketTime?: number;
+                chartPreviousClose?: number;
+              };
+              timestamp?: number[];
+              indicators?: {
+                quote?: Array<{
+                  open?: Array<number | null>;
+                  high?: Array<number | null>;
+                  low?: Array<number | null>;
+                  close?: Array<number | null>;
+                  volume?: Array<number | null>;
                 }>;
               };
-            };
-            const res = json?.chart?.result?.[0];
-            if (!res || !res.meta) return;
+            }>;
+          };
+        };
+        const res = json?.chart?.result?.[0];
+        if (!res || !res.meta) return;
 
-            const ts = res.timestamp ?? [];
-            const q = res.indicators?.quote?.[0];
-            if (!q || ts.length < 2) return;
+        const ts = res.timestamp ?? [];
+        const q = res.indicators?.quote?.[0];
+        if (!q || ts.length < 2) return;
 
-            const parsedBars: CandleBar[] = [];
-            for (let k = 0; k < ts.length; k++) {
-              const o = q.open?.[k];
-              const h = q.high?.[k];
-              const l = q.low?.[k];
-              const c = q.close?.[k];
-              const v = q.volume?.[k];
-              if (o == null || h == null || l == null || c == null) continue;
-              const istDate = new Date(ts[k] * 1000 + 19800 * 1000).toISOString().slice(0, 10);
-              parsedBars.push({
-                time: istDate.slice(5),
-                ts: ts[k] * 1000,
-                open: Number(o.toFixed(2)),
-                high: Number(h.toFixed(2)),
-                low: Number(l.toFixed(2)),
-                close: Number(c.toFixed(2)),
-                volume: Math.max(0, Math.round(v ?? 0)),
-              });
-            }
+        const parsedBars: CandleBar[] = [];
+        let rawQuoteSessionOpen: number | null = null;
+        const quoteSessionDate =
+          res.meta.regularMarketTime != null && Number.isFinite(res.meta.regularMarketTime)
+            ? new Date(res.meta.regularMarketTime * 1000 + 19800 * 1000).toISOString().slice(0, 10)
+            : todayIso;
 
-            if (parsedBars.length < 2) return;
-
-            const lastBar = parsedBars[parsedBars.length - 1];
-            const lastBarIstDate = new Date(lastBar.ts + 19800 * 1000).toISOString().slice(0, 10);
-            const isTodayBar = lastBarIstDate === todayIso;
-            const completedBars = isTodayBar ? parsedBars.slice(0, -1) : parsedBars;
-            const prevDayBar = completedBars[completedBars.length - 1] ?? parsedBars[0];
-
-            const prevClose = prevDayBar.close;
-            const ySide: Side = prevDayBar.close >= prevDayBar.open ? 'CE' : 'PE';
-
-            const regPrice = Number((res.meta.regularMarketPrice ?? prevClose).toFixed(2));
-            const todayOpenRaw = isTodayBar ? lastBar.open : regPrice;
-            const liveLtp =
-              isTodayBar && Math.abs(regPrice - prevClose) < 0.05 && todayOpenRaw > 0
-                ? todayOpenRaw
-                : regPrice;
-            const openPrice = todayOpenRaw > 0 ? todayOpenRaw : liveLtp;
-            const dayHigh = Number(
-              Math.max(liveLtp, res.meta.regularMarketDayHigh ?? liveLtp).toFixed(2)
-            );
-            const dayLow = Number(
-              Math.min(liveLtp, res.meta.regularMarketDayLow ?? liveLtp).toFixed(2)
-            );
-
-            const vols = completedBars.map((b) => b.volume).filter((v) => v > 0);
-            const avgDailyVol =
-              vols.length > 0
-                ? Math.round(vols.reduce((a, b) => a + b, 0) / vols.length)
-                : st.avgShares200d;
-
-            const prevOpenPrice = st.openPrice;
-            const priceChangedSignificantly = Math.abs(st.ltp - liveLtp) / Math.max(1, st.ltp) > 0.15;
-            st.meta.basePrice = liveLtp;
-            st.meta.strikeStep = inferStrikeStep(liveLtp);
-            st.prevClose = prevClose;
-            st.openPrice = openPrice;
-            st.ltp = liveLtp;
-            st.dayHigh = dayHigh;
-            st.dayLow = dayLow;
-            st.ySide = ySide;
-            st.side = liveLtp >= prevClose ? 'CE' : 'PE';
-            const prevCashShares = st.isLiveSynced ? st.cashShares : 0;
-            st.avgShares200d = Math.max(10000, avgDailyVol);
-            const expectedFrac = this.computeExpectedIntradayVolFraction(isTodayBar);
-            st.avgSharesSameMin20d = Math.max(4000, Math.round(avgDailyVol * expectedFrac));
-
-            const liveVol = res.meta.regularMarketVolume ?? 0;
-            if (liveVol > 0 && (!isTodayBar || liveVol !== prevDayBar.volume)) {
-              st.cashShares = liveVol;
-            } else {
-              st.cashShares = Math.round(avgDailyVol * 0.04);
-            }
-            const volDelta =
-              prevCashShares > 0 && st.cashShares > prevCashShares
-                ? st.cashShares - prevCashShares
-                : 0;
-            st.lastPollVolDelta = volDelta;
-            this.recordRvolSample(st);
-
-            if (
-              (range === '2y' ||
-                ((range === '1y' || range === '3mo') &&
-                  completedBars.length >= st.dailyBars.length)) &&
-              completedBars.length >= 15
-            ) {
-              st.dailyBars = completedBars;
-              const { darkLevels, lightLevels, zglOverlayLevels } = computeDarkAndLightLevels(
-                completedBars,
-                st.hourlyBars,
-                st.bars15m
-              );
-              st.darkLevels = darkLevels;
-              st.lightLevels = lightLevels;
-              st.zglLevels = zglOverlayLevels;
-            }
-
-            const expectedStep = inferStrikeStep(liveLtp);
-            const expectedStrike = Math.round(liveLtp / expectedStep) * expectedStep;
-            const needsOptionRebuild =
-              !st.isLiveSynced ||
-              priceChangedSignificantly ||
-              Math.abs(prevOpenPrice - openPrice) > 0.01 ||
-              st.option.side !== st.side ||
-              st.option.strike !== expectedStrike;
-
-            if (priceChangedSignificantly) {
-              st.bars5m = this.generateHistoricalBars(
-                48,
-                liveLtp,
-                0.0025,
-                0,
-                Math.max(1000, avgDailyVol / 75),
-                st.rng,
-                '5m'
-              );
-            } else {
-              const nowTickMs = Date.now();
-              this.upsertLiveCandle(st.bars1m, 60_000, liveLtp, volDelta, nowTickMs, true, 780);
-              this.upsertLiveCandle(st.bars5m, 300_000, liveLtp, volDelta, nowTickMs, true, 375);
-              this.upsertLiveCandle(st.bars15m, 900_000, liveLtp, volDelta, nowTickMs, true, 200);
-              this.upsertLiveCandle(st.hourlyBars, 3_600_000, liveLtp, volDelta, nowTickMs, true, 180);
-            }
-
-            if (needsOptionRebuild) {
-              const gapPctNow = ((liveLtp - prevClose) / Math.max(0.01, prevClose)) * 100;
-              st.option = this.buildOptionSnapshot(
-                st.meta,
-                openPrice,
-                liveLtp,
-                st.side,
-                gapPctNow,
-                1.2,
-                st.rng,
-                st.dailyBars
-              );
-            }
-
-            this.applyDynamicLevelGuyRoom(st, nowLabel);
-
-            st.isLiveSynced = true;
-            st.lastTickIst = nowLabel;
-            updated++;
-          } catch {
-            // Keep existing state
+        for (let k = 0; k < ts.length; k++) {
+          const istDate = new Date(ts[k] * 1000 + 19800 * 1000).toISOString().slice(0, 10);
+          const o = q.open?.[k];
+          const h = q.high?.[k];
+          const l = q.low?.[k];
+          const c = q.close?.[k];
+          const v = q.volume?.[k];
+          if (istDate === quoteSessionDate && o != null && Number.isFinite(o) && o > 0) {
+            rawQuoteSessionOpen = Number(o.toFixed(2));
           }
-        })
-      );
-    }
+          if (o == null || h == null || l == null || c == null) continue;
+          parsedBars.push({
+            time: istDate.slice(5),
+            ts: ts[k] * 1000,
+            open: Number(o.toFixed(2)),
+            high: Number(h.toFixed(2)),
+            low: Number(l.toFixed(2)),
+            close: Number(c.toFixed(2)),
+            volume: Math.max(0, Math.round(v ?? 0)),
+          });
+        }
+
+        if (parsedBars.length < 2) return;
+
+        const lastBar = parsedBars[parsedBars.length - 1];
+        const lastBarIstDate = new Date(lastBar.ts + 19800 * 1000).toISOString().slice(0, 10);
+        // Compare against quoteSessionDate (regularMarketTime's IST date), NOT calendar todayIso!
+        // This guarantees that after midnight IST, on weekends/holidays, and post-close,
+        // the latest trading session bar is NOT mistakenly used as prevClose (which zeroed out 160+ stocks).
+        const isQuoteSessionBar = lastBarIstDate === quoteSessionDate;
+        const isLiveCalendarToday = quoteSessionDate === todayIso;
+        const completedBars = isQuoteSessionBar ? parsedBars.slice(0, -1) : parsedBars;
+        const prevDayBar = completedBars[completedBars.length - 1] ?? parsedBars[0];
+
+        const prevClose = prevDayBar.close;
+        const ySide: Side = prevDayBar.close >= prevDayBar.open ? 'CE' : 'PE';
+
+        const regPrice = Number((res.meta.regularMarketPrice ?? prevClose).toFixed(2));
+        const todayOpenRaw = isQuoteSessionBar
+          ? lastBar.open
+          : rawQuoteSessionOpen !== null
+          ? rawQuoteSessionOpen
+          : regPrice;
+        const liveLtp =
+          isLiveCalendarToday && isQuoteSessionBar && Math.abs(regPrice - prevClose) < 0.05 && todayOpenRaw > 0
+            ? todayOpenRaw
+            : regPrice;
+        const openPrice = todayOpenRaw > 0 ? todayOpenRaw : liveLtp;
+        const dayHigh = Number(
+          Math.max(
+            liveLtp,
+            openPrice,
+            res.meta.regularMarketDayHigh ?? (isQuoteSessionBar ? lastBar.high : liveLtp)
+          ).toFixed(2)
+        );
+        const dayLow = Number(
+          Math.min(
+            liveLtp,
+            openPrice,
+            res.meta.regularMarketDayLow ?? (isQuoteSessionBar ? lastBar.low : liveLtp)
+          ).toFixed(2)
+        );
+
+        const vols = completedBars.map((b) => b.volume).filter((v) => v > 0);
+        const avgDailyVol =
+          vols.length > 0
+            ? Math.round(vols.reduce((a, b) => a + b, 0) / vols.length)
+            : st.avgShares200d;
+
+        const prevOpenPrice = st.openPrice;
+        const priceChangedSignificantly = Math.abs(st.ltp - liveLtp) / Math.max(1, st.ltp) > 0.15;
+        st.meta.basePrice = liveLtp;
+        st.meta.strikeStep = inferStrikeStep(liveLtp);
+        st.prevClose = prevClose;
+        st.openPrice = openPrice;
+        st.ltp = liveLtp;
+        st.dayHigh = dayHigh;
+        st.dayLow = dayLow;
+        st.ySide = ySide;
+        st.side = liveLtp >= prevClose ? 'CE' : 'PE';
+        const prevCashShares = st.isLiveSynced ? st.cashShares : 0;
+        st.avgShares200d = Math.max(10000, avgDailyVol);
+        const expectedFrac = this.computeExpectedIntradayVolFraction(isLiveCalendarToday);
+        st.avgSharesSameMin20d = Math.max(4000, Math.round(avgDailyVol * expectedFrac));
+
+        const liveVol = res.meta.regularMarketVolume ?? (isQuoteSessionBar ? lastBar.volume : 0);
+        if (liveVol > 0 && (!isLiveCalendarToday || liveVol !== prevDayBar.volume)) {
+          st.cashShares = liveVol;
+        } else {
+          st.cashShares = Math.round(avgDailyVol * 0.04);
+        }
+        const volDelta =
+          prevCashShares > 0 && st.cashShares > prevCashShares
+            ? st.cashShares - prevCashShares
+            : 0;
+        st.lastPollVolDelta = volDelta;
+        this.recordRvolSample(st);
+
+        if (
+          (range === '2y' ||
+            ((range === '1y' || range === '3mo') &&
+              completedBars.length >= st.dailyBars.length)) &&
+          completedBars.length >= 15
+        ) {
+          st.dailyBars = completedBars;
+          const { darkLevels, lightLevels, zglOverlayLevels } = computeDarkAndLightLevels(
+            completedBars,
+            st.hourlyBars,
+            st.bars15m
+          );
+          st.darkLevels = darkLevels;
+          st.lightLevels = lightLevels;
+          st.zglLevels = zglOverlayLevels;
+        }
+
+        const expectedStep = inferStrikeStep(liveLtp);
+        const expectedStrike = Math.round(liveLtp / expectedStep) * expectedStep;
+        const needsOptionRebuild =
+          !st.isLiveSynced ||
+          priceChangedSignificantly ||
+          Math.abs(prevOpenPrice - openPrice) > 0.01 ||
+          st.option.side !== st.side ||
+          st.option.strike !== expectedStrike;
+
+        if (priceChangedSignificantly) {
+          st.bars5m = this.generateHistoricalBars(
+            48,
+            liveLtp,
+            0.0025,
+            0,
+            Math.max(1000, avgDailyVol / 75),
+            st.rng,
+            '5m'
+          );
+        } else {
+          const nowTickMs = Date.now();
+          this.upsertLiveCandle(st.bars1m, 60_000, liveLtp, volDelta, nowTickMs, true, 780);
+          this.upsertLiveCandle(st.bars5m, 300_000, liveLtp, volDelta, nowTickMs, true, 375);
+          this.upsertLiveCandle(st.bars15m, 900_000, liveLtp, volDelta, nowTickMs, true, 200);
+          this.upsertLiveCandle(st.hourlyBars, 3_600_000, liveLtp, volDelta, nowTickMs, true, 180);
+        }
+
+        if (needsOptionRebuild) {
+          const gapPctNow = ((liveLtp - prevClose) / Math.max(0.01, prevClose)) * 100;
+          st.option = this.buildOptionSnapshot(
+            st.meta,
+            openPrice,
+            liveLtp,
+            st.side,
+            gapPctNow,
+            1.2,
+            st.rng,
+            st.dailyBars
+          );
+        }
+
+        this.applyDynamicLevelGuyRoom(st, nowLabel);
+
+        st.isLiveSynced = true;
+        st.lastTickIst = nowLabel;
+        updated++;
+      } catch {
+        // Keep existing state
+      }
+    });
 
     return updated;
   }
 
-  public async syncLiveNseBatchQuotes(fullRefresh = true): Promise<{
+  public async syncLiveNseBatchQuotes(
+    fullRefresh = true,
+    onProgressSnapshot?: (snap: MarketSnapshotResponse) => void
+  ): Promise<{
     updatedCount: number;
     mode: 'SIMULATED_NSE_FEED' | 'LIVE_HYBRID_NSE';
     note: string;
@@ -6488,50 +8277,31 @@ export class FnoMarketEngine {
       const symbols = Array.from(this.states.keys());
       const symSet = new Set(symbols);
 
-      const [updated, archives] = await Promise.all([
-        this.syncSymbolList(symbols, fullRefresh ? '2y' : '5d'),
-        fullRefresh ? fetchLast6DaysNseArchives(symSet) : Promise.resolve(null),
-      ]);
+      // Start NSE OI/Delivery archive fetch in background on fullRefresh so it never blocks fast live quote detection
+      const archivesPromise = fullRefresh
+        ? fetchLast6DaysNseArchives(symSet)
+            .then((archives) => {
+              this.oiDaysLoaded = archives.oiDaysLoaded;
+              this.deliveryDaysLoaded = archives.deliveryDaysLoaded;
+              for (const [sym, oiList] of archives.oiBySymbol.entries()) {
+                const st = this.states.get(sym);
+                if (st && oiList.length >= 2) st.oiHistory = oiList;
+              }
+              for (const [sym, delivList] of archives.deliveryBySymbol.entries()) {
+                const st = this.states.get(sym);
+                if (st && delivList.length >= 2) st.deliveryHistory = delivList;
+              }
+              if (this.dataSourceMode === 'LIVE_HYBRID_NSE') {
+                const updatedSnap = this.recomputeSnapshot();
+                onProgressSnapshot?.(updatedSnap);
+              }
+            })
+            .catch(() => {
+              // Archive endpoints can occasionally timeout; keep existing history
+            })
+        : Promise.resolve();
 
-      if (archives) {
-        this.oiDaysLoaded = archives.oiDaysLoaded;
-        this.deliveryDaysLoaded = archives.deliveryDaysLoaded;
-        for (const [sym, oiList] of archives.oiBySymbol.entries()) {
-          const st = this.states.get(sym);
-          if (st && oiList.length >= 2) st.oiHistory = oiList;
-        }
-        for (const [sym, delivList] of archives.deliveryBySymbol.entries()) {
-          const st = this.states.get(sym);
-          if (st && delivList.length >= 2) st.deliveryHistory = delivList;
-        }
-      }
-
-      if (fullRefresh) {
-        await this.syncIntraday15mBars(symbols);
-        this.lastFullRefreshIst = formatIstTime();
-      } else {
-        this.pollCycleCount++;
-        // Every incremental poll, refresh real 1m/5m bars for the top 16 stocks with biggest volume/price acceleration
-        const activeMovers = Array.from(this.states.values())
-          .map((st) => {
-            const relVolJump = st.lastPollVolDelta / Math.max(1000, st.avgSharesSameMin20d);
-            const postOpenMove = Math.abs(
-              ((st.ltp - st.openPrice) / Math.max(1, st.openPrice)) * 100
-            );
-            const rvolNow = st.cashShares / Math.max(1, st.avgSharesSameMin20d);
-            return {
-              symbol: st.meta.symbol,
-              priorityScore: relVolJump * 40 + postOpenMove * 2.5 + Math.min(8, rvolNow),
-            };
-          })
-          .sort((a, b) => b.priorityScore - a.priorityScore)
-          .slice(0, 16)
-          .map((x) => x.symbol);
-
-        if (activeMovers.length > 0 && this.pollCycleCount % 2 === 1) {
-          await this.syncIntraday15mBars(activeMovers);
-        }
-      }
+      const updated = await this.syncSymbolList(symbols, fullRefresh ? '2y' : '5d');
 
       if (updated > 0) {
         this.lastRealUpdateMs = Date.now();
@@ -6543,17 +8313,74 @@ export class FnoMarketEngine {
         }
         const snap = this.recomputeSnapshot();
         if (fullRefresh) {
+          this.lastFullRefreshIst = formatIstTime();
           this.alerts = [];
           this.alertDedupe.clear();
           this.strictAlignedActiveKeys.clear();
           this.seedInitialBreakoutAlerts();
+          // Broadcast live quotes & GOLD detections immediately (~3-5s) before intraday chart backfill completes
+          onProgressSnapshot?.(snap);
         } else {
           this.evaluateLiveAlerts(snap.stocks, formatIstTime());
         }
+
+        // Non-blocking intraday candle hydration: prioritize top movers first so 1m/5m/1h RSI & streaks detect fast
+        if (!this.isIntradayHydrating) {
+          this.isIntradayHydrating = true;
+          const rankedMovers = Array.from(this.states.values())
+            .map((st) => {
+              const relVolJump = st.lastPollVolDelta / Math.max(1000, st.avgSharesSameMin20d);
+              const pctMove = Math.abs(
+                ((st.ltp - st.prevClose) / Math.max(1, st.prevClose)) * 100
+              );
+              const rvolNow = st.cashShares / Math.max(1, st.avgSharesSameMin20d);
+              return {
+                symbol: st.meta.symbol,
+                priorityScore: relVolJump * 40 + pctMove * 3.0 + Math.min(8, rvolNow),
+              };
+            })
+            .sort((a, b) => b.priorityScore - a.priorityScore)
+            .map((x) => x.symbol);
+
+          if (fullRefresh) {
+            const wave1 = rankedMovers.slice(0, 40);
+            const wave2 = rankedMovers.slice(40);
+            void (async () => {
+              try {
+                await this.syncIntraday15mBars(wave1, false);
+                const snapWave1 = this.recomputeSnapshot();
+                this.evaluateLiveAlerts(snapWave1.stocks, formatIstTime());
+                onProgressSnapshot?.(snapWave1);
+
+                await this.syncIntraday15mBars(wave2, false);
+                await archivesPromise;
+                const snapWave2 = this.recomputeSnapshot();
+                this.evaluateLiveAlerts(snapWave2.stocks, formatIstTime());
+                onProgressSnapshot?.(snapWave2);
+              } finally {
+                this.isIntradayHydrating = false;
+              }
+            })();
+          } else {
+            this.pollCycleCount++;
+            const topActive = rankedMovers.slice(0, 24);
+            void (async () => {
+              try {
+                await this.syncIntraday15mBars(topActive, true);
+                const snapAfterBars = this.recomputeSnapshot();
+                this.evaluateLiveAlerts(snapAfterBars.stocks, formatIstTime());
+                onProgressSnapshot?.(snapAfterBars);
+              } finally {
+                this.isIntradayHydrating = false;
+              }
+            })();
+          }
+        }
+
         return {
           updatedCount: updated,
           mode: 'LIVE_HYBRID_NSE',
-          note: `Refreshed ${updated}/${symbols.length} NSE quotes, 15m MTF candles, ${this.oiDaysLoaded}d OI & ${this.deliveryDaysLoaded}d Delivery %.`,
+          note: `Refreshed ${updated}/${symbols.length} NSE quotes (intraday MTF & archives hydrating in background).`,
         };
       }
       return {
@@ -6564,6 +8391,472 @@ export class FnoMarketEngine {
     } finally {
       this.isSyncing = false;
     }
+  }
+
+  public getBreakoutHorizonWorkspace(): BreakoutHorizonResponse {
+    const snap = this.getSnapshot();
+    const rowBySymbol = new Map<string, StockAnalyticsRow>();
+    for (const r of snap.stocks) {
+      rowBySymbol.set(r.symbol, r);
+    }
+    const hasReal = (snap.realPriceCount ?? 0) > 0;
+    const toIstDateIso = (tsMs: number) =>
+      new Date(tsMs + 19800 * 1000).toISOString().slice(0, 10);
+
+    const rows: BreakoutHorizonRow[] = [];
+    let historySum = 0;
+    let maxHistoryDays = 0;
+
+    for (const st of this.states.values()) {
+      if (hasReal && !st.isLiveSynced) continue;
+      const snapRow = rowBySymbol.get(st.meta.symbol);
+      if (!snapRow) continue;
+
+      const bars = st.dailyBars;
+      const n = bars.length;
+      if (n < 5) continue;
+
+      historySum += n;
+      if (n > maxHistoryDays) maxHistoryDays = n;
+
+      const ltp = st.ltp;
+      const dayHigh = Math.max(st.dayHigh, ltp);
+      const dayLow = Math.min(st.dayLow, ltp);
+
+      // Walk backwards through ALL completed prior trading days (~500 days / 2Y)
+      let ceBreakoutDays = 0;
+      let ceLastHigherDateIso: string | null = null;
+      let ceLastHigherPrice: number | null = null;
+      let ceBrokenHigh: number | null = null;
+      for (let i = n - 1; i >= 0; i--) {
+        if (ltp > bars[i].high) {
+          ceBreakoutDays++;
+          if (ceBrokenHigh === null || bars[i].high > ceBrokenHigh) {
+            ceBrokenHigh = bars[i].high;
+          }
+        } else {
+          ceLastHigherDateIso = toIstDateIso(bars[i].ts);
+          ceLastHigherPrice = Number(bars[i].high.toFixed(2));
+          break;
+        }
+      }
+
+      let ceIntradayPeakDays = 0;
+      for (let i = n - 1; i >= 0; i--) {
+        if (dayHigh > bars[i].high) {
+          ceIntradayPeakDays++;
+        } else {
+          break;
+        }
+      }
+
+      let peBreakoutDays = 0;
+      let peLastLowerDateIso: string | null = null;
+      let peLastLowerPrice: number | null = null;
+      let peBrokenLow: number | null = null;
+      for (let i = n - 1; i >= 0; i--) {
+        if (ltp < bars[i].low) {
+          peBreakoutDays++;
+          if (peBrokenLow === null || bars[i].low < peBrokenLow) {
+            peBrokenLow = bars[i].low;
+          }
+        } else {
+          peLastLowerDateIso = toIstDateIso(bars[i].ts);
+          peLastLowerPrice = Number(bars[i].low.toFixed(2));
+          break;
+        }
+      }
+
+      let peIntradayPeakDays = 0;
+      for (let i = n - 1; i >= 0; i--) {
+        if (dayLow < bars[i].low) {
+          peIntradayPeakDays++;
+        } else {
+          break;
+        }
+      }
+
+      // Multi-horizon checkpoints from prior completed trading sessions
+      const rangeExtreme = (lookback: number): { high: number | null; low: number | null } => {
+        if (n < Math.min(lookback, 10)) return { high: null, low: null };
+        const slice = bars.slice(-lookback);
+        if (slice.length === 0) return { high: null, low: null };
+        let hi = -Infinity;
+        let lo = Infinity;
+        for (const b of slice) {
+          if (b.high > hi) hi = b.high;
+          if (b.low < lo) lo = b.low;
+        }
+        return {
+          high: Number(hi.toFixed(2)),
+          low: Number(lo.toFixed(2)),
+        };
+      };
+
+      const r20 = rangeExtreme(20);
+      const r42 = n >= 40 ? rangeExtreme(42) : { high: null, low: null };
+      const r63 = n >= 60 ? rangeExtreme(63) : { high: null, low: null };
+      const r126 = n >= 120 ? rangeExtreme(126) : { high: null, low: null };
+
+      // 52-Week (252 trading days) High & Low with exact dates
+      const bars52w = bars.slice(-252);
+      let prior52wHigh = -Infinity;
+      let prior52wLow = Infinity;
+      let high52wDateIso: string | null = null;
+      let low52wDateIso: string | null = null;
+      for (const b of bars52w) {
+        if (b.high > prior52wHigh) {
+          prior52wHigh = b.high;
+          high52wDateIso = toIstDateIso(b.ts);
+        }
+        if (b.low < prior52wLow) {
+          prior52wLow = b.low;
+          low52wDateIso = toIstDateIso(b.ts);
+        }
+      }
+      prior52wHigh = Number(prior52wHigh.toFixed(2));
+      prior52wLow = Number(prior52wLow.toFixed(2));
+      const high52w = Number(Math.max(prior52wHigh, dayHigh).toFixed(2));
+      const low52w = Number(Math.min(prior52wLow, dayLow).toFixed(2));
+
+      const distTo52wHighPct = Number(
+        (((ltp - prior52wHigh) / Math.max(0.01, prior52wHigh)) * 100).toFixed(2)
+      );
+      const distTo52wLowPct = Number(
+        (((ltp - prior52wLow) / Math.max(0.01, prior52wLow)) * 100).toFixed(2)
+      );
+      const range52wPosPct = Number(
+        (high52w > low52w
+          ? Math.max(0, Math.min(100, ((ltp - low52w) / (high52w - low52w)) * 100))
+          : 50
+        ).toFixed(1)
+      );
+
+      const hasFullYear = bars52w.length >= 200;
+      const isNew52wHigh = ltp > prior52wHigh && hasFullYear;
+      const isNew52wLow = ltp < prior52wLow && hasFullYear;
+      const touched52wHighToday = dayHigh > prior52wHigh && hasFullYear;
+      const touched52wLowToday = dayLow < prior52wLow && hasFullYear;
+      const isNear52wHigh = !isNew52wHigh && distTo52wHighPct >= -3.0 && distTo52wHighPct <= 0;
+      const isNear52wLow = !isNew52wLow && distTo52wLowPct <= 3.0 && distTo52wLowPct >= 0;
+      const isAllHistoryHigh = ceBreakoutDays >= n && n >= 20;
+      const isAllHistoryLow = peBreakoutDays >= n && n >= 20;
+
+      // Determine active breakout side
+      let side: Side = snapRow.side;
+      if (ceBreakoutDays > 0 && ceBreakoutDays >= peBreakoutDays) {
+        side = 'CE';
+      } else if (peBreakoutDays > 0) {
+        side = 'PE';
+      } else if (isNear52wHigh && !isNear52wLow) {
+        side = 'CE';
+      } else if (isNear52wLow && !isNear52wHigh) {
+        side = 'PE';
+      } else if (ceIntradayPeakDays > 0 && ceIntradayPeakDays >= peIntradayPeakDays) {
+        side = 'CE';
+      } else if (peIntradayPeakDays > 0) {
+        side = 'PE';
+      }
+
+      const breakoutDays = side === 'CE' ? ceBreakoutDays : peBreakoutDays;
+      const intradayPeakBreakoutDays = side === 'CE' ? ceIntradayPeakDays : peIntradayPeakDays;
+      const brokenLevelPrice =
+        side === 'CE'
+          ? ceBrokenHigh !== null
+            ? Number(ceBrokenHigh.toFixed(2))
+            : null
+          : peBrokenLow !== null
+          ? Number(peBrokenLow.toFixed(2))
+          : null;
+      const pctBeyondBrokenLevel =
+        brokenLevelPrice !== null && brokenLevelPrice > 0
+          ? Number(
+              (side === 'CE'
+                ? ((ltp - brokenLevelPrice) / brokenLevelPrice) * 100
+                : ((brokenLevelPrice - ltp) / brokenLevelPrice) * 100
+              ).toFixed(2)
+            )
+          : null;
+      const lastHigherOrLowerDateIso = side === 'CE' ? ceLastHigherDateIso : peLastLowerDateIso;
+      const lastHigherOrLowerPrice = side === 'CE' ? ceLastHigherPrice : peLastLowerPrice;
+      const breakoutMonthsApprox = Number((breakoutDays / 21).toFixed(1));
+
+      let breakoutSpanLabel = 'Inside Range';
+      if (side === 'CE' && isAllHistoryHigh) {
+        breakoutSpanLabel = n >= 450 ? `2Y High (${n}D)` : n >= 245 ? `52W+ High (${n}D)` : `All-Hist High (${n}D)`;
+      } else if (side === 'PE' && isAllHistoryLow) {
+        breakoutSpanLabel = n >= 450 ? `2Y Low (${n}D)` : n >= 245 ? `52W+ Low (${n}D)` : `All-Hist Low (${n}D)`;
+      } else if (breakoutDays >= 252) {
+        breakoutSpanLabel = `52W+ (${breakoutDays}D)`;
+      } else if (breakoutDays >= 126) {
+        breakoutSpanLabel = `${breakoutMonthsApprox.toFixed(1)}M (${breakoutDays}D)`;
+      } else if (breakoutDays >= 63) {
+        breakoutSpanLabel = `${breakoutMonthsApprox.toFixed(1)}M (${breakoutDays}D)`;
+      } else if (breakoutDays >= 42) {
+        breakoutSpanLabel = `${breakoutMonthsApprox.toFixed(1)}M (${breakoutDays}D)`;
+      } else if (breakoutDays >= 20) {
+        breakoutSpanLabel = `1M+ (${breakoutDays}D)`;
+      } else if (breakoutDays >= 5) {
+        breakoutSpanLabel = `${breakoutDays}D`;
+      } else if (breakoutDays > 0) {
+        breakoutSpanLabel = `${breakoutDays}D`;
+      } else if (isNear52wHigh) {
+        breakoutSpanLabel = `Near 52W H (${distTo52wHighPct.toFixed(1)}%)`;
+      } else if (isNear52wLow) {
+        breakoutSpanLabel = `Near 52W L (+${distTo52wLowPct.toFixed(1)}%)`;
+      } else if (intradayPeakBreakoutDays >= 20) {
+        breakoutSpanLabel = `Retest (Peak ${intradayPeakBreakoutDays}D)`;
+      }
+
+      let horizonBucket: BreakoutHorizonBucket = 'NONE';
+      if (isNew52wHigh || isNew52wLow || breakoutDays >= 252) {
+        horizonBucket = '52W_BREAK';
+      } else if (breakoutDays >= 126) {
+        horizonBucket = '6M_BREAK';
+      } else if (breakoutDays >= 63) {
+        horizonBucket = '3M_BREAK';
+      } else if (breakoutDays >= 42) {
+        horizonBucket = '2M_BREAK';
+      } else if (breakoutDays >= 20) {
+        horizonBucket = '1M_BREAK';
+      } else if (isNear52wHigh || isNear52wLow) {
+        horizonBucket = 'NEAR_52W';
+      } else if (breakoutDays >= 5) {
+        horizonBucket = 'SHORT_TERM';
+      }
+
+      const broke20d = breakoutDays >= 20;
+      const broke42d = breakoutDays >= 42;
+      const broke63d = breakoutDays >= 63;
+      const broke126d = breakoutDays >= 126;
+      const broke252d = isNew52wHigh || isNew52wLow || breakoutDays >= 252;
+
+      const turnoverCr = Number(((st.cashShares * st.ltp) / 1e7).toFixed(2));
+      const est1Lot3PctRs = Math.round(st.ltp * 0.03 * 0.55 * st.meta.lotSize);
+
+      rows.push({
+        symbol: st.meta.symbol,
+        sector: st.meta.sector,
+        sectorIndex: snapRow.sectorIndex ?? undefined,
+        tier: st.meta.tier,
+        side,
+        liveDaySide: snapRow.side,
+        ltp: Number(ltp.toFixed(2)),
+        prevClose: Number(st.prevClose.toFixed(2)),
+        dayHigh: Number(dayHigh.toFixed(2)),
+        dayLow: Number(dayLow.toFixed(2)),
+        liveChangePct: snapRow.liveChangePct,
+        gapPct: snapRow.gapPct,
+        rvolTm20: snapRow.rvolTm20,
+        turnoverCr,
+        cashShares: st.cashShares,
+        rsi6Daily: snapRow.strictConfluence?.rsi6Daily ?? snapRow.mtfRsi['1D']?.rsi14 ?? null,
+        rsi5_1hOpt:
+          side === 'CE'
+            ? snapRow.strictConfluence?.rsi10_1hOptCe ?? null
+            : snapRow.strictConfluence?.rsi10_1hOptPe ?? null,
+        lotSize: st.meta.lotSize,
+        optionSymbol: snapRow.option.optionSymbol,
+        optionStrike: snapRow.option.strike,
+        optionSide: snapRow.option.side,
+        optionLtp: snapRow.option.ltp,
+        est1Lot3PctRs,
+        priority: snapRow.priority,
+        positionalTier: snapRow.positionalPriority?.tier ?? null,
+        candleStreak5m: (() => {
+          const sc = snapRow.strictConfluence;
+          const liveMax = Math.max(sc?.m5CandlesGt70Of8 ?? 0, sc?.m5CandlesLt30Of8 ?? 0);
+          return liveMax >= 6 ? liveMax : sc?.m5StreakPeakCount ?? 0;
+        })(),
+        historyDaysAvailable: n,
+        breakoutDays,
+        intradayPeakBreakoutDays,
+        ceBreakoutDays,
+        peBreakoutDays,
+        breakoutMonthsApprox,
+        breakoutSpanLabel,
+        brokenLevelPrice,
+        pctBeyondBrokenLevel,
+        lastHigherOrLowerDateIso,
+        lastHigherOrLowerPrice,
+        horizonBucket,
+        prior52wHigh,
+        prior52wLow,
+        high52w,
+        low52w,
+        high52wDateIso,
+        low52wDateIso,
+        distTo52wHighPct,
+        distTo52wLowPct,
+        range52wPosPct,
+        isNew52wHigh,
+        isNew52wLow,
+        touched52wHighToday,
+        touched52wLowToday,
+        isNear52wHigh,
+        isNear52wLow,
+        isAllHistoryHigh,
+        isAllHistoryLow,
+        high20d: r20.high,
+        low20d: r20.low,
+        high42d: r42.high,
+        low42d: r42.low,
+        high63d: r63.high,
+        low63d: r63.low,
+        high126d: r126.high,
+        low126d: r126.low,
+        broke20d,
+        broke42d,
+        broke63d,
+        broke126d,
+        broke252d,
+      });
+    }
+
+    // Default sort: longest real trading-day breakout first, then nearest 52W extreme, then RVOL
+    rows.sort((a, b) => {
+      if (b.breakoutDays !== a.breakoutDays) return b.breakoutDays - a.breakoutDays;
+      const aNear = a.isNear52wHigh || a.isNear52wLow ? 1 : 0;
+      const bNear = b.isNear52wHigh || b.isNear52wLow ? 1 : 0;
+      if (bNear !== aNear) return bNear - aNear;
+      const aDist = a.side === 'CE' ? Math.abs(a.distTo52wHighPct) : Math.abs(a.distTo52wLowPct);
+      const bDist = b.side === 'CE' ? Math.abs(b.distTo52wHighPct) : Math.abs(b.distTo52wLowPct);
+      if (Math.abs(aDist - bDist) > 0.05) return aDist - bDist;
+      return (b.rvolTm20 ?? 0) - (a.rvolTm20 ?? 0);
+    });
+
+    const summary = {
+      new52wHighCount: rows.filter((r) => r.isNew52wHigh).length,
+      new52wLowCount: rows.filter((r) => r.isNew52wLow).length,
+      near52wHighCount: rows.filter((r) => r.isNear52wHigh).length,
+      near52wLowCount: rows.filter((r) => r.isNear52wLow).length,
+      break6mPlusCount: rows.filter((r) => r.broke126d).length,
+      break3mPlusCount: rows.filter((r) => r.broke63d).length,
+      break2mPlusCount: rows.filter((r) => r.broke42d).length,
+      break1mPlusCount: rows.filter((r) => r.broke20d).length,
+      ceBreak20dCount: rows.filter((r) => r.side === 'CE' && r.broke20d).length,
+      peBreak20dCount: rows.filter((r) => r.side === 'PE' && r.broke20d).length,
+    };
+
+    return {
+      generatedAtIst: formatIstTime(),
+      universeEvaluated: rows.length,
+      avgHistoryDays: rows.length > 0 ? Math.round(historySum / rows.length) : 0,
+      maxHistoryDays,
+      summary,
+      rows,
+    };
+  }
+
+  public exportBreakoutHorizonCsv(): { filename: string; csv: string } {
+    const data = this.getBreakoutHorizonWorkspace();
+    const todayIso = new Date(Date.now() + 19800 * 1000).toISOString().slice(0, 10);
+    const filename = `breakout-days-52w-${todayIso}.csv`;
+
+    const headers = [
+      'Symbol',
+      'Sector',
+      'Side',
+      'Horizon_Bucket',
+      'Breakout_Trading_Days',
+      'Intraday_Peak_Days',
+      'Breakout_Months',
+      'Breakout_Span_Label',
+      'Last_Higher_Or_Lower_Date',
+      'Last_Higher_Or_Lower_Price',
+      'Broken_Level_Price',
+      'Pct_Beyond_Level',
+      'History_Days_Loaded',
+      'Live_LTP',
+      'Day_Chg_Pct',
+      'Prior_52W_High',
+      '52W_High_Date',
+      'Dist_To_52W_High_Pct',
+      'Prior_52W_Low',
+      '52W_Low_Date',
+      'Dist_To_52W_Low_Pct',
+      'Range_52W_Pos_Pct',
+      'Is_New_52W_High',
+      'Is_New_52W_Low',
+      'Is_Near_52W_High_3Pct',
+      'Is_Near_52W_Low_3Pct',
+      '20D_High_1M',
+      '42D_High_2M',
+      '63D_High_3M',
+      '126D_High_6M',
+      '20D_Low_1M',
+      '42D_Low_2M',
+      '63D_Low_3M',
+      '126D_Low_6M',
+      'RVOL',
+      'Turnover_Cr',
+      'Daily_RSI6',
+      'Opt_1H_RSI5',
+      'ATM_Option',
+      'ATM_Option_LTP',
+      'Lot_Size',
+      'Est_1Lot_3Pct_Rs',
+    ];
+
+    const esc = (v: unknown) => {
+      if (v === null || v === undefined) return '';
+      const s = String(v);
+      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+
+    const lines = [
+      headers.join(','),
+      ...data.rows.map((r) =>
+        [
+          r.symbol,
+          r.sector,
+          r.side,
+          r.horizonBucket,
+          r.breakoutDays,
+          r.intradayPeakBreakoutDays,
+          r.breakoutMonthsApprox,
+          r.breakoutSpanLabel,
+          r.lastHigherOrLowerDateIso ?? 'FULL_HISTORY_EXTREME',
+          r.lastHigherOrLowerPrice ?? '',
+          r.brokenLevelPrice ?? '',
+          r.pctBeyondBrokenLevel ?? '',
+          r.historyDaysAvailable,
+          r.ltp,
+          r.liveChangePct,
+          r.prior52wHigh,
+          r.high52wDateIso ?? '',
+          r.distTo52wHighPct,
+          r.prior52wLow,
+          r.low52wDateIso ?? '',
+          r.distTo52wLowPct,
+          r.range52wPosPct,
+          r.isNew52wHigh ? 'YES' : 'NO',
+          r.isNew52wLow ? 'YES' : 'NO',
+          r.isNear52wHigh ? 'YES' : 'NO',
+          r.isNear52wLow ? 'YES' : 'NO',
+          r.high20d ?? '',
+          r.high42d ?? '',
+          r.high63d ?? '',
+          r.high126d ?? '',
+          r.low20d ?? '',
+          r.low42d ?? '',
+          r.low63d ?? '',
+          r.low126d ?? '',
+          r.rvolTm20 ?? '',
+          r.turnoverCr,
+          r.rsi6Daily ?? '',
+          r.rsi5_1hOpt ?? '',
+          r.optionSymbol,
+          r.optionLtp,
+          r.lotSize,
+          r.est1Lot3PctRs,
+        ]
+          .map(esc)
+          .join(',')
+      ),
+    ];
+
+    return { filename, csv: lines.join('\n') };
   }
 
   public getIsLiveRunning(): boolean {

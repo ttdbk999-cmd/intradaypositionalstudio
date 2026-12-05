@@ -159,5 +159,29 @@
   }
 }
 
+/* Seamless horizontal terminal ticker marquee (pauses cleanly on hover) */
+@keyframes terminal-ticker-scroll {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.terminal-ticker-track {
+  display: flex;
+  width: max-content;
+  will-change: transform;
+  animation: terminal-ticker-scroll var(--ticker-duration, 28s) linear infinite;
+}
+
+.terminal-ticker-container:hover .terminal-ticker-track,
+.terminal-ticker-paused .terminal-ticker-track {
+  animation-play-state: paused;
+}
+
+
+
 
 

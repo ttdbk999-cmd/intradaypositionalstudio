@@ -1,4 +1,5 @@
 import {
+  BellOff,
   BellRing,
   Clock,
   Flame,
@@ -9,8 +10,6 @@ import {
   Search,
   TrendingDown,
   TrendingUp,
-  Volume2,
-  VolumeX,
 } from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
 import type {
@@ -42,11 +41,11 @@ interface CandlesMomentumViewProps {
   stocks: StockAnalyticsRow[];
   timestampIst: string;
   isRefreshing?: boolean;
-  soundEnabled: boolean;
+  candleAlertsEnabled: boolean;
   candleNotifyMin: CandleNotifyMin;
   recentCandleAlerts: CandleAlertEvent[];
   pinnedSymbols: Set<string>;
-  onToggleSound: () => void;
+  onToggleCandleAlerts: () => void;
   onChangeCandleNotifyMin: (min: CandleNotifyMin) => void;
   onTestCandleAlert: () => void;
   onTogglePinSymbol: (symbol: string) => void;
@@ -137,11 +136,11 @@ export const CandlesMomentumView: React.FC<CandlesMomentumViewProps> = ({
   stocks,
   timestampIst,
   isRefreshing = false,
-  soundEnabled,
+  candleAlertsEnabled,
   candleNotifyMin,
   recentCandleAlerts,
   pinnedSymbols,
-  onToggleSound,
+  onToggleCandleAlerts,
   onChangeCandleNotifyMin,
   onTestCandleAlert,
   onTogglePinSymbol,
@@ -202,7 +201,12 @@ export const CandlesMomentumView: React.FC<CandlesMomentumViewProps> = ({
           : `Intraday Rev ${streakSide}`,
         cashZoneLabel: formatCashZone(streakSide, pp?.pivotBreakoutZone),
         posScore: pp?.totalScore ?? 0,
-        firstAppearedIst: sc.m5StreakFirstAppearedIst ?? sc.m5Streak6AtIst ?? sc.m5StreakLatestAtIst ?? null,
+        firstAppearedIst:
+          s.firstDetectedAtIst ??
+          sc.m5StreakFirstAppearedIst ??
+          sc.m5Streak6AtIst ??
+          sc.m5StreakLatestAtIst ??
+          null,
         firstAppearedMs: sc.m5StreakFirstAppearedMs ?? sc.m5StreakLatestAtMs ?? 0,
         alignedAtIst: sc.m5StreakLatestAtIst ?? sc.m5StreakPeakAtIst ?? null,
         alignedAtMs: sc.m5StreakLatestAtMs ?? sc.m5StreakPeakAtMs ?? 0,
@@ -443,59 +447,66 @@ export const CandlesMomentumView: React.FC<CandlesMomentumViewProps> = ({
               />
             </div>
 
-            {/* Notification Level Control */}
-            <div className="inline-flex items-center rounded border border-slate-700 bg-[#0B1120] p-0.5 text-xs">
-              <span className="px-2 text-[11px] text-amber-300 inline-flex items-center gap-1 whitespace-nowrap">
-                <BellRing className="w-3 h-3" />
-                Notify
-              </span>
-              {(
-                [
-                  [6, '6/7/8'],
-                  [7, '7/8+'],
-                  [8, '8/8'],
-                ] as const
-              ).map(([lvl, lbl]) => (
-                <button
-                  key={lvl}
-                  type="button"
-                  onClick={() => onChangeCandleNotifyMin(lvl)}
-                  className={`px-2 py-1 rounded font-mono-num whitespace-nowrap cursor-pointer transition-colors ${
-                    candleNotifyMin === lvl
-                      ? 'bg-amber-500 text-slate-950 font-bold'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {lbl}
-                </button>
-              ))}
-            </div>
-
-            {/* Voice Toggle + Test Alert */}
+            {/* Candle Alerts Self-Toggle (OFF by default — voice stays IMP Positional ONLY) */}
             <button
               type="button"
-              onClick={onToggleSound}
+              onClick={onToggleCandleAlerts}
+              title={
+                candleAlertsEnabled
+                  ? 'Candle popup alerts are ON (visual only — voice stays IMP Positional only). Click to turn OFF.'
+                  : 'Candle alerts are OFF. Click to turn ON visual candle popup alerts.'
+              }
               className={`px-2.5 py-1 rounded border text-xs inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
-                soundEnabled
-                  ? 'border-emerald-500/70 bg-emerald-950/40 text-emerald-200 font-semibold'
+                candleAlertsEnabled
+                  ? 'border-amber-500/80 bg-amber-950/45 text-amber-200 font-semibold'
                   : 'border-slate-800 bg-[#0B1120] text-slate-400 hover:text-slate-200'
               }`}
             >
-              {soundEnabled ? (
-                <Volume2 className="w-3.5 h-3.5 text-emerald-400" />
+              {candleAlertsEnabled ? (
+                <BellRing className="w-3.5 h-3.5 text-amber-400" />
               ) : (
-                <VolumeX className="w-3.5 h-3.5 text-slate-500" />
+                <BellOff className="w-3.5 h-3.5 text-slate-500" />
               )}
-              <span>{soundEnabled ? 'Voice On' : 'Voice Off'}</span>
+              <span>Candle Alerts: {candleAlertsEnabled ? 'ON' : 'OFF'}</span>
             </button>
 
-            <button
-              type="button"
-              onClick={onTestCandleAlert}
-              className="px-2.5 py-1 rounded border border-slate-700 bg-[#0B1120] text-xs text-cyan-300 hover:border-cyan-500/70 whitespace-nowrap cursor-pointer"
-            >
-              Test Alert
-            </button>
+            {candleAlertsEnabled && (
+              <>
+                <div className="inline-flex items-center rounded border border-slate-700 bg-[#0B1120] p-0.5 text-xs">
+                  <span className="px-2 text-[11px] text-amber-300 whitespace-nowrap">
+                    Level
+                  </span>
+                  {(
+                    [
+                      [6, '6/7/8'],
+                      [7, '7/8+'],
+                      [8, '8/8'],
+                    ] as const
+                  ).map(([lvl, lbl]) => (
+                    <button
+                      key={lvl}
+                      type="button"
+                      onClick={() => onChangeCandleNotifyMin(lvl)}
+                      className={`px-2 py-1 rounded font-mono-num whitespace-nowrap cursor-pointer transition-colors ${
+                        candleNotifyMin === lvl
+                          ? 'bg-amber-500 text-slate-950 font-bold'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={onTestCandleAlert}
+                  className="px-2.5 py-1 rounded border border-slate-700 bg-[#0B1120] text-xs text-cyan-300 hover:border-cyan-500/70 whitespace-nowrap cursor-pointer"
+                >
+                  Test Popup
+                </button>
+              </>
+            )}
 
             {/* Sort Order */}
             <div className="inline-flex rounded border border-slate-800 bg-[#0B1120] p-0.5 text-xs">
@@ -609,8 +620,8 @@ export const CandlesMomentumView: React.FC<CandlesMomentumViewProps> = ({
           </div>
         </div>
 
-        {/* Live Session Candle Trigger Strip */}
-        {recentCandleAlerts.length > 0 && (
+        {/* Live Session Candle Trigger Strip (only shown when user turns Candle Alerts ON) */}
+        {candleAlertsEnabled && recentCandleAlerts.length > 0 && (
           <div className="border-t border-slate-800/90 pt-2.5 flex flex-wrap items-center gap-2 text-xs">
             <span className="font-mono-num text-[11px] font-semibold text-amber-300 inline-flex items-center gap-1 shrink-0">
               <BellRing className="w-3 h-3" />
@@ -891,17 +902,17 @@ export const CandlesMomentumView: React.FC<CandlesMomentumViewProps> = ({
                         <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
                           <div className="inline-flex items-center gap-1.5">
                             <Clock className="w-3 h-3 text-amber-400 shrink-0" />
-                            <span className="text-slate-400">
-                              {r.bucketOf8 === 8 ? '8/8 Hit' : `${r.bucketOf8}/8 Aligned`}
-                            </span>
+                            <span className="text-slate-400">Detected</span>
                             <span className="text-amber-300 font-semibold">
-                              {r.alignedAtIst ? `${r.alignedAtIst} IST` : 'Session'}
+                              {(r.firstAppearedIst ?? r.alignedAtIst)
+                                ? `${r.firstAppearedIst ?? r.alignedAtIst} IST`
+                                : 'Session'}
                             </span>
                             {elapsed && <span className="text-slate-400">({elapsed})</span>}
                           </div>
-                          {r.firstAppearedIst && r.firstAppearedIst !== r.alignedAtIst && (
+                          {r.alignedAtIst && r.firstAppearedIst && r.alignedAtIst !== r.firstAppearedIst && (
                             <span className="text-[10.5px] text-sky-300">
-                              1st Appeared {shortHm(r.firstAppearedIst)}
+                              {r.bucketOf8 === 8 ? '8/8' : `${r.bucketOf8}/8`} @ {shortHm(r.alignedAtIst)}
                             </span>
                           )}
                         </div>

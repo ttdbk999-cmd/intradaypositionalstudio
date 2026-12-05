@@ -462,17 +462,17 @@ export const W1W4DailyReportPanel: React.FC<W1W4DailyReportPanelProps> = ({
                       </span>
                     </div>
                     <div className="text-[10.5px] font-mono-num text-slate-400">
-                      ₹{r.atmStrike} {r.side}: ₹{r.atmOptionEntryEst.toFixed(1)} → ₹
-                      {r.atmOptionCurrentEst.toFixed(1)} · Hold {r.totalMinutes.toFixed(1)}m · RVOL{' '}
+                      ₹{r.atmStrike} {r.side}: ₹{r.atmOptionEntryEst.toFixed(1)} → Peak ₹
+                      {(r.atmOptionBestEst ?? r.atmOptionCurrentEst).toFixed(1)} · Hold {r.totalMinutes.toFixed(1)}m · RVOL{' '}
                       {r.entryRvol !== null ? `${r.entryRvol.toFixed(1)}x` : 'N/A'}
                     </div>
                   </div>
                   <div className="text-right font-mono-num shrink-0">
                     <div className="text-emerald-400 font-semibold">
-                      {fmtRs(r.estLotPnlRs ?? 0)}
+                      +₹{Math.max(0, r.bestEstLotPnlRs ?? r.estLotPnlRs ?? 0).toLocaleString('en-IN')}
                     </div>
-                    <div className="text-[10px] text-slate-400">
-                      Peak +₹{Math.max(0, r.bestEstLotPnlRs ?? 0).toLocaleString('en-IN')}
+                    <div className="text-[10px] text-sky-300">
+                      Peak @ {r.peakPriceTimeIst ?? r.entryTimeIst}
                     </div>
                   </div>
                 </div>
@@ -684,20 +684,14 @@ export const W1W4DailyReportPanel: React.FC<W1W4DailyReportPanelProps> = ({
                       {r.entryRvol !== null ? `${r.entryRvol.toFixed(1)}x` : 'N/A'}
                     </td>
                     <td className="py-2 px-2.5 text-right text-slate-300">
-                      ₹{r.atmOptionEntryEst.toFixed(1)} → ₹{r.atmOptionCurrentEst.toFixed(1)}
+                      ₹{r.atmOptionEntryEst.toFixed(1)} → ₹{(r.atmOptionBestEst ?? r.atmOptionCurrentEst).toFixed(1)}
                     </td>
                     <td className="py-2 px-3 text-right">
-                      <div
-                        className={
-                          pnl >= 0
-                            ? 'text-emerald-400 font-semibold'
-                            : 'text-rose-400 font-semibold'
-                        }
-                      >
-                        {fmtRs(pnl)}
+                      <div className="text-emerald-400 font-semibold">
+                        +₹{Math.max(0, peak, pnl).toLocaleString('en-IN')}
                       </div>
-                      <div className="text-[10px] text-slate-400">
-                        Peak +₹{peak.toLocaleString('en-IN')}
+                      <div className="text-[10px] text-sky-300">
+                        Peak @ {r.peakPriceTimeIst ?? r.entryTimeIst}
                       </div>
                     </td>
                   </tr>

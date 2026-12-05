@@ -1,0 +1,16 @@
+{
+  "BAJAJHLDNG:PE": {
+    "sessionDateIso": "2026-12-02",
+    "side": "PE",
+    "streak6Ms": 1796187000000,
+    "streak6Ist": "10:20:00",
+    "streak6OptLtp": 462.21,
+    "streak7Ms": 1796187300000,
+    "streak7Ist": "10:25:00",
+    "streak7OptLtp": 472.33,
+    "streak8Ms": 1796187600000,
+    "streak8Ist": "10:30:00",
+    "streak8OptLtp": 480.88,
+    "peakCount": 8
+  }
+}

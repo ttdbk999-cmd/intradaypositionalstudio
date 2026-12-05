@@ -21,6 +21,8 @@ import type {
   PositionalPriorityTier,
   Side,
   StockAnalyticsRow,
+  W1W4LiveTimingItem,
+  W1W4LiveTimingResponse,
 } from '../types/market.js';
 import { speakPositionalPriorityAlert } from '../utils/sound.js';
 import { useStockHover } from './StockHoverChart.js';
@@ -232,11 +234,36 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
   const [scorecardSort, setScorecardSort] = useState<ScorecardSortMode>('SCORE');
   const [miniCharts, setMiniCharts] = useState<Record<string, OptionMiniChartItem>>({});
   const [clockState, setClockState] = useState(() => computeIstOvernightWindowStatus());
+  const [wallTimingMap, setWallTimingMap] = useState<Record<string, W1W4LiveTimingItem>>({});
 
   useEffect(() => {
     const id = window.setInterval(() => setClockState(computeIstOvernightWindowStatus()), 15_000);
     return () => window.clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    if (sectionMode === 'SCORECARD') return;
+    let alive = true;
+    const fetchTiming = () => {
+      if (document.visibilityState === 'hidden') return;
+      fetch('/api/w1w4-records/live-timing')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((res: W1W4LiveTimingResponse | null) => {
+          if (alive && res?.bySymbolSide) {
+            setWallTimingMap(res.bySymbolSide);
+          }
+        })
+        .catch(() => {
+          // Ignore transient fetch errors
+        });
+    };
+    fetchTiming();
+    const id = window.setInterval(fetchTiming, 8000);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+    };
+  }, [sectionMode]);
 
   // All stocks sorted by Positional Priority — ZGL score (GAPBOARD ranking itself stays untouched)
   const rankedByPriority = useMemo(() => {
@@ -457,7 +484,7 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
       score: sample.positionalPriority.totalScore,
       tierLabel: sample.positionalPriority.tierLabel,
       rank: sample.positionalPriority.rank,
-      timeIst: sample.positionalPriority.detectedAtIst ?? timestampIst,
+      timeIst: sample.firstDetectedAtIst ?? sample.positionalPriority.detectedAtIst ?? timestampIst,
       force: true,
     });
   };
@@ -600,8 +627,8 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
             [
               {
                 id: 'HIGH_PRIORITY' as const,
-                label: 'HIGH PRIORITY',
-                range: 'Top 12 · 7/7 First',
+                label: 'GOLD · HIGH PRIORITY',
+                range: 'Top 6 Elite (₹10k–40k)',
                 count: tierCounts.HIGH_PRIORITY,
                 tone: 'text-amber-300',
                 activeBorder: 'border-amber-400 bg-amber-950/45',
@@ -617,7 +644,7 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
               {
                 id: 'STRENGTHENING' as const,
                 label: 'STRENGTHENING',
-                range: 'Top 15 Runners-Up',
+                range: 'Top 6 High-RVOL',
                 count: tierCounts.STRENGTHENING,
                 tone: 'text-emerald-400',
                 activeBorder: 'border-emerald-500/70 bg-emerald-950/30',
@@ -681,7 +708,7 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
           <div className="flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-amber-400" />
             <h3 className="font-display font-semibold text-sm text-slate-100">
-              High-Priority Positional (7/7 Top Priority · CE &gt; R2/R3 · PE &lt; S2/S3 · Opt &gt; R1 · Top 12 Cap)
+              Elite Institutional Positional (Top 6 Cap · RVOL ≥1.5x Top 25% · Vol Top 35% · Opt RSI5 ≥70 · 1L Cap ≥₹7.5k)
             </h3>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -784,11 +811,27 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
                         <span
                           className={`px-2 py-0.5 rounded border text-[10px] font-mono-num font-semibold ${styles.badge}`}
                         >
-                          {pp.tierLabel}
+                          {pp.isGoldHighlight ? '★ GOLD' : pp.tierLabel}
                         </span>
                         {pp.sevenConditionScore === 7 && (
                           <span className="px-1.5 py-0.5 rounded border border-amber-300 bg-amber-400/25 text-amber-100 text-[10px] font-mono-num font-bold">
                             ★ 7/7 TOP
+                          </span>
+                        )}
+                        {stock.swingCoil && (
+                          <span
+                            title={`Pre-Breakout Coil (${stock.swingCoil.scoreOf4}/4 from ${stock.swingCoil.basisDateIso}) · Trigger ${stock.swingCoil.side === 'CE' ? 'SH' : 'SL'} ₹${stock.swingCoil.triggerPrice.toFixed(1)} · Vol ${stock.swingCoil.vol3ToVol20.toFixed(2)}x${stock.swingCoil.triggeredAtIst ? ` · Broke at ${stock.swingCoil.triggeredAtIst}` : ''}`}
+                            className={`px-1.5 py-0.5 rounded border text-[10px] font-mono-num font-bold ${
+                              stock.swingCoil.triggeredLive
+                                ? 'border-emerald-400/90 bg-emerald-500/25 text-emerald-100'
+                                : stock.swingCoil.tier === 'READY_4_OF_4'
+                                  ? 'border-sky-400/80 bg-sky-500/20 text-sky-100'
+                                  : 'border-amber-400/70 bg-amber-500/15 text-amber-200'
+                            }`}
+                          >
+                            {stock.swingCoil.triggeredLive
+                              ? `COIL ${stock.swingCoil.scoreOf4}/4 · BROKE ${stock.swingCoil.side === 'CE' ? 'SH' : 'SL'}`
+                              : `COIL ${stock.swingCoil.scoreOf4}/4`}
                           </span>
                         )}
                         {(() => {
@@ -842,6 +885,8 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
                         </div>
                         <div className="text-[10px] text-slate-400 mt-0.5">
                           7-Cond: {pp.sevenConditionScore}/7 · 1H Opt R5: {pp.rsi5_1hOpt.toFixed(0)}
+                          {pp.rvolPercentile !== undefined ? ` · RVOL p${pp.rvolPercentile}` : ''}
+                          {pp.projected1Lot3PctRs ? ` · 1L Cap ₹${(pp.projected1Lot3PctRs / 1000).toFixed(1)}k` : ''}
                         </div>
                       </div>
 
@@ -876,7 +921,10 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
                       <span className="inline-flex items-center gap-1 text-amber-300 font-semibold">
                         <Clock className="w-3 h-3 text-amber-400 shrink-0" />
                         <span>
-                          DETECTED {pp.detectedAtIst ? `${pp.detectedAtIst} IST` : 'Pending'}
+                          DETECTED{' '}
+                          {(stock.firstDetectedAtIst ?? pp.detectedAtIst)
+                            ? `${stock.firstDetectedAtIst ?? pp.detectedAtIst} IST`
+                            : 'Pending'}
                         </span>
                       </span>
                       {pp.minutesSinceDetection !== null && (
@@ -1025,11 +1073,11 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
               <Crown className="w-4 h-4 text-amber-400 shrink-0" />
               <div>
                 <h3 className="font-display font-semibold text-sm text-amber-200">
-                  High-Priority Elite List ({stickyAbove70Stocks.length} / Top 12 Cap)
+                  High-Priority Elite List ({stickyAbove70Stocks.length} / Top 6 Cap)
                 </h3>
                 <p className="text-[11px] text-slate-400">
-                  Strict institutional filter: CE above Cash R2/R3, PE below Cash S2/S3, ATM Option
-                  &gt; R1/R2/R3, Score ≥ 70, and 7/7 Full Alignment always ranked #1.
+                  Strict institutional filter: RVOL ≥1.5x (Top 25% of universe), High Turnover (Top 35%),
+                  1H Opt RSI(5) ≥70, Strong Directional RSI, Cash &gt; R2/S2, Option &gt; R1, and ₹10k–₹40k 1-lot move capacity.
                 </p>
               </div>
             </div>
@@ -1389,10 +1437,29 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
                                 : '—'}
                             </span>
                           </div>
-                          <div className="flex items-center justify-between text-[9.5px] font-mono-num border-t border-slate-800/80 pt-1">
-                            <span className="text-amber-300/90 truncate">
-                              Det {pp?.detectedAtIst ? pp.detectedAtIst : '—'}
-                            </span>
+                          <div className="flex items-center justify-between text-[9.5px] font-mono-num border-t border-slate-800/80 pt-1 gap-1">
+                            {(() => {
+                              const wt = wallTimingMap[`${s.symbol}:${s.side}`];
+                              const canonicalDet =
+                                s.firstDetectedAtIst ??
+                                pp?.detectedAtIst ??
+                                wt?.firstEntryIst ??
+                                wt?.windowEntryTimes?.[win.id] ??
+                                null;
+                              return (
+                                <span
+                                  className="inline-flex items-center gap-1 text-sky-300 truncate"
+                                  title={`Detected at ${canonicalDet ?? '—'} IST`}
+                                >
+                                  <Clock className="w-2.5 h-2.5 shrink-0 text-sky-400" />
+                                  <span>
+                                    {canonicalDet
+                                      ? `${win.id} ${canonicalDet}`
+                                      : `Det —`}
+                                  </span>
+                                </span>
+                              );
+                            })()}
                             {pp?.optMoveSinceDetectPct !== null &&
                             pp?.optMoveSinceDetectPct !== undefined ? (
                               <span
@@ -1592,6 +1659,22 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
                               ★7/7 TOP
                             </span>
                           )}
+                          {s.swingCoil && (
+                            <span
+                              title={`Pre-Breakout Coil (${s.swingCoil.scoreOf4}/4 from ${s.swingCoil.basisDateIso}) · Trigger ${s.swingCoil.side === 'CE' ? 'SH' : 'SL'} ₹${s.swingCoil.triggerPrice.toFixed(1)} · Vol ${s.swingCoil.vol3ToVol20.toFixed(2)}x${s.swingCoil.triggeredAtIst ? ` · Broke at ${s.swingCoil.triggeredAtIst}` : ''}`}
+                              className={`px-1 py-0 rounded border text-[9px] font-mono-num font-bold ${
+                                s.swingCoil.triggeredLive
+                                  ? 'border-emerald-400/90 bg-emerald-500/25 text-emerald-100'
+                                  : s.swingCoil.tier === 'READY_4_OF_4'
+                                    ? 'border-sky-400/80 bg-sky-500/20 text-sky-100'
+                                    : 'border-amber-400/70 bg-amber-500/15 text-amber-200'
+                              }`}
+                            >
+                              {s.swingCoil.triggeredLive
+                                ? `COIL ${s.swingCoil.scoreOf4}/4 · BROKE ${s.swingCoil.side === 'CE' ? 'SH' : 'SL'}`
+                                : `COIL ${s.swingCoil.scoreOf4}/4`}
+                            </span>
+                          )}
                           {(() => {
                             const cb = getCashPivotBadge(s.side, pp.pivotBreakoutZone);
                             const ob = getOptPivotBadge(pp.optionPivotZone);
@@ -1622,7 +1705,7 @@ export const ImpPositionalView: React.FC<ImpPositionalViewProps> = ({
                       <td className="py-2 px-2.5 font-mono-num whitespace-nowrap">
                         <div className="flex items-center gap-1.5">
                           <span className="text-amber-300 font-semibold">
-                            {pp.detectedAtIst ?? '—'}
+                            {s.firstDetectedAtIst ?? pp.detectedAtIst ?? '—'}
                           </span>
                           {(() => {
                             const fb = getFreshnessBadge(pp.freshnessTag);

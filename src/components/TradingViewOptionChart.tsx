@@ -494,7 +494,8 @@ export const TradingViewOptionChart: React.FC<TradingViewOptionChartProps> = ({
 
   // Locate exact candle matching positional detection timestamp (if present in chart bars)
   const detectedAtMs = stock.positionalPriority?.detectedAtMs ?? null;
-  const detectedAtIst = stock.positionalPriority?.detectedAtIst ?? null;
+  const detectedAtIst =
+    stock.firstDetectedAtIst ?? stock.positionalPriority?.detectedAtIst ?? null;
   const detectedOptLtp = stock.positionalPriority?.detectedOptionLtp ?? null;
   let detectBarIdx: number | null = null;
   if (detectedAtMs !== null && allBars.length > 0) {

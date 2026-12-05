@@ -1,0 +1,189 @@
+[
+  {
+    "id": "SEC-CE-2026-12-04-09:15:00-NIFTY IT",
+    "sessionDateIso": "2026-12-04",
+    "side": "CE",
+    "timeIst": "09:15:00",
+    "fromSector": null,
+    "toSector": "NIFTY IT",
+    "pctChange": 1.76,
+    "postOpenMovePct": 1.02,
+    "source": "INTRADAY_5M"
+  },
+  {
+    "id": "SEC-PE-2026-12-04-09:15:00-NIFTY REALTY",
+    "sessionDateIso": "2026-12-04",
+    "side": "PE",
+    "timeIst": "09:15:00",
+    "fromSector": null,
+    "toSector": "NIFTY REALTY",
+    "pctChange": -1.28,
+    "postOpenMovePct": -0.96,
+    "source": "INTRADAY_5M"
+  },
+  {
+    "id": "SEC-CE-2026-12-04-09:25:00-NIFTY FMCG",
+    "sessionDateIso": "2026-12-04",
+    "side": "CE",
+    "timeIst": "09:25:00",
+    "fromSector": "NIFTY IT",
+    "toSector": "NIFTY FMCG",
+    "pctChange": 1.3,
+    "postOpenMovePct": 1.08,
+    "source": "INTRADAY_5M"
+  },
+  {
+    "id": "SEC-PE-2026-12-04-09:25:00-NIFTY METAL",
+    "sessionDateIso": "2026-12-04",
+    "side": "PE",
+    "timeIst": "09:25:00",
+    "fromSector": "NIFTY REALTY",
+    "toSector": "NIFTY METAL",
+    "pctChange": -0.7,
+    "postOpenMovePct": -0.51,
+    "source": "INTRADAY_5M"
+  },
+  {
+    "id": "SEC-CE-2026-12-04-09:30:00-NIFTY IT",
+    "sessionDateIso": "2026-12-04",
+    "side": "CE",
+    "timeIst": "09:30:00",
+    "fromSector": "NIFTY FMCG",
+    "toSector": "NIFTY IT",
+    "pctChange": 1.59,
+    "postOpenMovePct": 0.85,
+    "source": "INTRADAY_5M"
+  },
+  {
+    "id": "SEC-PE-2026-12-04-09:30:00-NIFTY REALTY",
+    "sessionDateIso": "2026-12-04",
+    "side": "PE",
+    "timeIst": "09:30:00",
+    "fromSector": "NIFTY METAL",
+    "toSector": "NIFTY REALTY",
+    "pctChange": -1.04,
+    "postOpenMovePct": -0.72,
+    "source": "INTRADAY_5M"
+  },
+  {
+    "id": "SEC-PE-2026-12-04-09:35:00-NIFTY INFRA",
+    "sessionDateIso": "2026-12-04",
+    "side": "PE",
+    "timeIst": "09:35:00",
+    "fromSector": "NIFTY REALTY",
+    "toSector": "NIFTY INFRA",
+    "pctChange": -1.09,
+    "postOpenMovePct": -0.62,
+    "source": "INTRADAY_5M"
+  },
+  {
+    "id": "SEC-PE-2026-12-04-09:45:00-NIFTY REALTY",
+    "sessionDateIso": "2026-12-04",
+    "side": "PE",
+    "timeIst": "09:45:00",
+    "fromSector": "NIFTY INFRA",
+    "toSector": "NIFTY REALTY",
+    "pctChange": -1.46,
+    "postOpenMovePct": -1.14,
+    "source": "INTRADAY_5M"
+  },
+  {
+    "id": "SEC-CE-2026-12-04-10:20:00-NIFTY BANK",
+    "sessionDateIso": "2026-12-04",
+    "side": "CE",
+    "timeIst": "10:20:00",
+    "fromSector": "NIFTY IT",
+    "toSector": "NIFTY BANK",
+    "pctChange": 1.07,
+    "postOpenMovePct": 1.17,
+    "source": "INTRADAY_5M"
+  },
+  {
+    "id": "SEC-PE-2026-12-04-10:20:00-NIFTY HEALTHCARE",
+    "sessionDateIso": "2026-12-04",
+    "side": "PE",
+    "timeIst": "10:20:00",
+    "fromSector": "NIFTY REALTY",
+    "toSector": "NIFTY HEALTHCARE",
+    "pctChange": -0.96,
+    "postOpenMovePct": -0.83,
+    "source": "INTRADAY_5M"
+  },
+  {
+    "id": "SEC-PE-2026-12-04-10:25:00-NIFTY INFRA",
+    "sessionDateIso": "2026-12-04",
+    "side": "PE",
+    "timeIst": "10:25:00",
+    "fromSector": "NIFTY HEALTHCARE",
+    "toSector": "NIFTY INFRA",
+    "pctChange": -1.25,
+    "postOpenMovePct": -0.78,
+    "source": "INTRADAY_5M"
+  },
+  {
+    "id": "SEC-PE-2026-12-04-10:35:00-NIFTY REALTY",
+    "sessionDateIso": "2026-12-04",
+    "side": "PE",
+    "timeIst": "10:35:00",
+    "fromSector": "NIFTY INFRA",
+    "toSector": "NIFTY REALTY",
+    "pctChange": -1.27,
+    "postOpenMovePct": -0.95,
+    "source": "INTRADAY_5M"
+  },
+  {
+    "id": "SEC-PE-2026-12-04-10:40:00-NIFTY HEALTHCARE",
+    "sessionDateIso": "2026-12-04",
+    "side": "PE",
+    "timeIst": "10:40:00",
+    "fromSector": "NIFTY REALTY",
+    "toSector": "NIFTY HEALTHCARE",
+    "pctChange": -0.98,
+    "postOpenMovePct": -0.85,
+    "source": "INTRADAY_5M"
+  },
+  {
+    "id": "SEC-PE-2026-12-04-11:00:00-NIFTY INFRA",
+    "sessionDateIso": "2026-12-04",
+    "side": "PE",
+    "timeIst": "11:00:00",
+    "fromSector": "NIFTY HEALTHCARE",
+    "toSector": "NIFTY INFRA",
+    "pctChange": -1.23,
+    "postOpenMovePct": -0.77,
+    "source": "INTRADAY_5M"
+  },
+  {
+    "id": "SEC-PE-2026-12-04-11:05:00-NIFTY HEALTHCARE",
+    "sessionDateIso": "2026-12-04",
+    "side": "PE",
+    "timeIst": "11:05:00",
+    "fromSector": "NIFTY INFRA",
+    "toSector": "NIFTY HEALTHCARE",
+    "pctChange": -1.15,
+    "postOpenMovePct": -1.01,
+    "source": "INTRADAY_5M"
+  },
+  {
+    "id": "SEC-PE-2026-12-04-12:45:00-NIFTY INFRA",
+    "sessionDateIso": "2026-12-04",
+    "side": "PE",
+    "timeIst": "12:45:00",
+    "fromSector": "NIFTY HEALTHCARE",
+    "toSector": "NIFTY INFRA",
+    "pctChange": -1.6,
+    "postOpenMovePct": -1.14,
+    "source": "INTRADAY_5M"
+  },
+  {
+    "id": "SEC-PE-2026-12-04-13:00:00-NIFTY HEALTHCARE",
+    "sessionDateIso": "2026-12-04",
+    "side": "PE",
+    "timeIst": "13:00:00",
+    "fromSector": "NIFTY INFRA",
+    "toSector": "NIFTY HEALTHCARE",
+    "pctChange": -1.56,
+    "postOpenMovePct": -1.43,
+    "source": "INTRADAY_5M"
+  }
+]

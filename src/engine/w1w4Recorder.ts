@@ -14,18 +14,19 @@ import type {
   W1W4RecordEntry,
   W1W4RecorderStatus,
   W1W4WindowId,
+  W1W4WindowTransitionItem,
 } from '../types/market.js';
 import { marketEngine } from './marketEngine.js';
 
 const OPTION_PRICING_MODEL_VERSION = 4;
-const OPENING_WARMUP_SEC = 30; // Skip 09:15:00-09:15:29 while first live NSE batch replaces prior-day close prices
+const OPENING_WARMUP_SEC = 10; // Brief 10s warmup at 09:08 pre-open while live NSE batch hydrates
 const MIN_CONFIRM_TICKS = 2; // Require 2 consecutive samples in W1-W4 before logging a new row (filters 0.0m flickers)
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const IST_OFFSET_MS = 19800 * 1000;
-const MARKET_OPEN_MIN = 9 * 60 + 15; // 09:15 IST
+const MARKET_OPEN_MIN = 9 * 60 + 8; // 09:08 IST (captures 09:08–09:15 pre-open equilibrium + 09:15 open)
 const MARKET_CLOSE_MIN = 15 * 60 + 30; // 15:30 IST
 const STALL_THRESHOLD_MS = 90_000;
 
@@ -86,6 +87,18 @@ function getIstClock(nowMs = Date.now()) {
 
 function round2(n: number): number {
   return Number(n.toFixed(2));
+}
+
+function isValidMarketTimeIst(t: string | null | undefined): t is string {
+  return typeof t === 'string' && /^\d{2}:\d{2}:\d{2}$/.test(t) && t >= '09:08:00' && t <= '15:30:00';
+}
+
+function parseIstMinutes(timeIst: string, fallbackMin: number): number {
+  const parts = timeIst.split(':').map(Number);
+  if (parts.length >= 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1])) {
+    return parts[0] * 60 + parts[1];
+  }
+  return fallbackMin;
 }
 
 function isPositiveFromOpen(s: StockAnalyticsRow): boolean {
@@ -153,6 +166,7 @@ function escapeHtml(val: unknown): string {
 }
 
 function getTimeSlotLabel(minOfDay: number): string {
+  if (minOfDay < 9 * 60 + 15) return '09:08–09:15 (Pre-Open)';
   if (minOfDay < 9 * 60 + 30) return '09:15–09:30';
   if (minOfDay < 9 * 60 + 45) return '09:30–09:45';
   if (minOfDay < 10 * 60 + 15) return '09:45–10:15';
@@ -196,14 +210,110 @@ export class W1W4DailyRecorder {
 
   private recomputeLockedOptionMetrics(
     entry: W1W4RecordEntry,
-    liveRow?: StockAnalyticsRow
+    liveRow?: StockAnalyticsRow,
+    forceRecalcStrikeAndIv = false
   ): boolean {
     const prevEntry = entry.atmOptionEntryEst;
-    const prevCurr = entry.atmOptionCurrentEst;
-    const prevPnl = entry.estLotPnlRs;
+    const prevBest = entry.atmOptionBestEst;
+    const prevBestPnl = entry.bestEstLotPnlRs;
     const prevVer = entry.optionPricingModelVersion;
 
+    // Primary source of truth: exact 5-minute Option Chart candles for this symbol/date/side.
+    // Guarantees 100% parity between Option Chart (Option Bottom -> Option Peak), W1-W4 cards, Daily Record, and CSV.
+    const optStats = marketEngine.getIntradayOptionChartStats(
+      entry.symbol,
+      entry.date,
+      entry.side
+    );
+    if (optStats) {
+      entry.atmStrike = optStats.strike;
+      entry.lotSize = optStats.lotSize;
+      entry.entryIvPct = optStats.ivPct;
+      entry.entryPrice = optStats.spotBottom;
+      entry.bestPrice = optStats.spotPeak;
+      entry.currentPrice = optStats.spotPeak;
+      entry.worstPrice = entry.side === 'CE' ? optStats.daySpotLow : optStats.daySpotHigh;
+      entry.bestMovePct = optStats.spotMovePct;
+      entry.currentMovePct = optStats.spotMovePct;
+      const rawW =
+        entry.entryPrice > 0
+          ? ((entry.side === 'CE'
+              ? entry.worstPrice - entry.entryPrice
+              : entry.entryPrice - entry.worstPrice) /
+              entry.entryPrice) *
+            100
+          : 0;
+      entry.worstMovePct = round2(Math.min(0, rawW));
+      entry.peakPriceTimeIst = optStats.optPeakTimeIst;
+      entry.atmOptionEntryEst = optStats.optBottom;
+      entry.atmOptionBestEst = optStats.optPeak;
+      entry.atmOptionCurrentEst = optStats.optPeak;
+      entry.atmOptionWorstEst = optStats.dayOptLow;
+      entry.peakOptionPnlPerShare = optStats.optGainPerShare;
+      entry.peakOptionPnlPct = optStats.optGainPct;
+      entry.optionPnlPerShare = optStats.optGainPerShare;
+      entry.optionPnlPct = optStats.optGainPct;
+      entry.bestEstLotPnlRs = optStats.peakLotPnlRs;
+      entry.estLotPnlRs = optStats.peakLotPnlRs;
+      entry.maxDrawdownLotPnlRs = Math.min(
+        0,
+        Math.round((optStats.dayOptLow - optStats.optBottom) * optStats.lotSize)
+      );
+      entry.optionPricingModelVersion = OPTION_PRICING_MODEL_VERSION;
+      entry.optionPriceSource = 'ESTIMATED_BS';
+
+      return (
+        prevVer !== entry.optionPricingModelVersion ||
+        prevEntry !== entry.atmOptionEntryEst ||
+        prevBest !== entry.atmOptionBestEst ||
+        prevBestPnl !== entry.bestEstLotPnlRs
+      );
+    }
+
+    // Fallback for older historical dates outside the 5-day 5m candle window:
+    // Enforce monotonic Peak Spot AND Worst Spot:
+    // CE: worstPrice <= entryPrice <= bestPrice
+    // PE: bestPrice <= entryPrice <= worstPrice
+    const enforcedBestSpot =
+      entry.side === 'CE'
+        ? round2(Math.max(entry.entryPrice, entry.bestPrice || entry.entryPrice))
+        : round2(Math.min(entry.entryPrice, entry.bestPrice > 0 ? entry.bestPrice : entry.entryPrice));
+    entry.bestPrice = enforcedBestSpot;
+
+    const enforcedWorstSpot =
+      entry.side === 'CE'
+        ? round2(
+            Math.min(
+              entry.entryPrice,
+              entry.worstPrice > 0 ? entry.worstPrice : entry.entryPrice
+            )
+          )
+        : round2(
+            Math.max(
+              entry.entryPrice,
+              entry.worstPrice > 0 ? entry.worstPrice : entry.entryPrice
+            )
+          );
+    entry.worstPrice = enforcedWorstSpot;
+
+    const rawBestMove =
+      entry.entryPrice > 0
+        ? ((entry.bestPrice - entry.entryPrice) / entry.entryPrice) * 100
+        : 0;
+    entry.bestMovePct = round2(Math.max(0, entry.side === 'CE' ? rawBestMove : -rawBestMove));
+
+    const rawWorstMove =
+      entry.entryPrice > 0
+        ? ((entry.worstPrice - entry.entryPrice) / entry.entryPrice) * 100
+        : 0;
+    entry.worstMovePct = round2(Math.min(0, entry.side === 'CE' ? rawWorstMove : -rawWorstMove));
+
+    if (!entry.peakPriceTimeIst) {
+      entry.peakPriceTimeIst = entry.entryTimeIst;
+    }
+
     const needsEntryRepair =
+      forceRecalcStrikeAndIv ||
       entry.optionPricingModelVersion !== OPTION_PRICING_MODEL_VERSION ||
       !Number.isFinite(entry.atmOptionEntryEst) ||
       entry.atmOptionEntryEst <= 0;
@@ -235,19 +345,12 @@ export class W1W4DailyRecorder {
     entry.lotSize = lotSize;
     entry.entryIvPct = ivToUse;
 
-    // Always evaluate entry, current, and best on the exact same DTE & locked IV so
-    // intraday P&L is 100% monotonic with spot price (zero theta/IV mismatch sign flips).
+    // Evaluate entry, peak, and worst on the exact same DTE & locked IV so
+    // peak option profit is 100% monotonic with peak spot price.
     const entryEst = Math.max(0.25, round2(entryQuote.price));
     entry.atmOptionEntryEst = entryEst;
     entry.optionPricingModelVersion = OPTION_PRICING_MODEL_VERSION;
 
-    const currQuote = marketEngine.estimateOptionPriceForSymbol(
-      entry.symbol,
-      entry.currentPrice,
-      entry.atmStrike,
-      entry.side,
-      ivToUse
-    );
     const bestQuote = marketEngine.estimateOptionPriceForSymbol(
       entry.symbol,
       entry.bestPrice,
@@ -255,27 +358,43 @@ export class W1W4DailyRecorder {
       entry.side,
       ivToUse
     );
+    const worstQuote = marketEngine.estimateOptionPriceForSymbol(
+      entry.symbol,
+      entry.worstPrice > 0 ? entry.worstPrice : entry.entryPrice,
+      entry.atmStrike,
+      entry.side,
+      ivToUse
+    );
 
-    const currEst = round2(currQuote.price);
-    const bestEst = round2(Math.max(entryEst, currEst, bestQuote.price));
-    const pnlPerShare = round2(currEst - entryEst);
-    const pnlPct = round2((pnlPerShare / entryEst) * 100);
-    const estLotPnlRs = Math.round(pnlPerShare * lotSize);
-    const bestPnlPerShare = Math.max(0, round2(bestEst - entryEst));
-    const bestEstLotPnlRs = Math.max(0, estLotPnlRs, Math.round(bestPnlPerShare * lotSize));
+    const bestEst = round2(Math.max(entryEst, bestQuote.price));
+    const worstEst = round2(Math.max(0.15, Math.min(entryEst, worstQuote.price)));
+    const peakPnlPerShare = Math.max(0, round2(bestEst - entryEst));
+    const peakPnlPct = entryEst > 0 ? round2((peakPnlPerShare / entryEst) * 100) : 0;
+    const bestEstLotPnlRs = Math.max(0, Math.round(peakPnlPerShare * lotSize));
+    const worstPnlPerShare = Math.min(0, round2(worstEst - entryEst));
+    const maxDrawdownLotPnlRs = Math.min(0, Math.round(worstPnlPerShare * lotSize));
 
-    entry.atmOptionCurrentEst = currEst;
+    // Peak-only recording policy: recorded value & profit reflect the stock's Peak
+    // (updating strictly upward when a new higher peak is crossed, never degrading on later pullbacks).
+    entry.currentPrice = entry.bestPrice;
+    entry.currentMovePct = entry.bestMovePct;
     entry.atmOptionBestEst = bestEst;
-    entry.optionPnlPerShare = pnlPerShare;
-    entry.optionPnlPct = pnlPct;
-    entry.estLotPnlRs = estLotPnlRs;
+    entry.atmOptionCurrentEst = bestEst;
+    entry.atmOptionWorstEst = worstEst;
+    entry.peakOptionPnlPerShare = peakPnlPerShare;
+    entry.peakOptionPnlPct = peakPnlPct;
+    entry.optionPnlPerShare = peakPnlPerShare;
+    entry.optionPnlPct = peakPnlPct;
     entry.bestEstLotPnlRs = bestEstLotPnlRs;
+    entry.estLotPnlRs = bestEstLotPnlRs;
+    entry.maxDrawdownLotPnlRs = maxDrawdownLotPnlRs;
+    entry.optionPriceSource = 'ESTIMATED_BS';
 
     return (
       prevVer !== entry.optionPricingModelVersion ||
       prevEntry !== entry.atmOptionEntryEst ||
-      prevCurr !== entry.atmOptionCurrentEst ||
-      prevPnl !== entry.estLotPnlRs
+      prevBest !== entry.atmOptionBestEst ||
+      prevBestPnl !== entry.bestEstLotPnlRs
     );
   }
 
@@ -286,10 +405,6 @@ export class W1W4DailyRecorder {
   ): boolean {
     let changed = false;
     const liveLtp = round2(liveRow.ltp);
-    if (entry.currentPrice !== liveLtp) {
-      entry.currentPrice = liveLtp;
-      changed = true;
-    }
     if (entry.liveSide !== liveRow.side) {
       entry.liveSide = liveRow.side;
       changed = true;
@@ -332,25 +447,71 @@ export class W1W4DailyRecorder {
       changed = true;
     }
 
-    const rawMovePct =
+    // Check both live tick LTP and active 5m bar High/Low so intra-poll wicks inside W1-W4 are captured accurately
+    const liveBarStats = marketEngine.getIntradayBarStats(
+      entry.symbol,
+      entry.date,
+      entry.side,
+      entry.entryTimeIst
+    );
+    const candidatePeak =
+      entry.side === 'CE'
+        ? round2(Math.max(liveLtp, liveBarStats?.latestBarHigh ?? liveLtp))
+        : round2(
+            Math.min(
+              liveLtp,
+              liveBarStats && liveBarStats.latestBarLow > 0 ? liveBarStats.latestBarLow : liveLtp
+            )
+          );
+    const candidateWorst =
+      entry.side === 'CE'
+        ? round2(
+            Math.min(
+              liveLtp,
+              liveBarStats && liveBarStats.latestBarLow > 0 ? liveBarStats.latestBarLow : liveLtp
+            )
+          )
+        : round2(Math.max(liveLtp, liveBarStats?.latestBarHigh ?? liveLtp));
+
+    const peakMovePct =
       entry.entryPrice > 0
-        ? ((liveRow.ltp - entry.entryPrice) / entry.entryPrice) * 100
+        ? ((entry.side === 'CE'
+            ? candidatePeak - entry.entryPrice
+            : entry.entryPrice - candidatePeak) /
+            entry.entryPrice) *
+          100
         : 0;
-    const directionalMovePct = entry.side === 'CE' ? rawMovePct : -rawMovePct;
-    const nextMovePct = round2(directionalMovePct);
-    if (entry.currentMovePct !== nextMovePct) {
-      entry.currentMovePct = nextMovePct;
+    const worstMovePct =
+      entry.entryPrice > 0
+        ? ((entry.side === 'CE'
+            ? candidateWorst - entry.entryPrice
+            : entry.entryPrice - candidateWorst) /
+            entry.entryPrice) *
+          100
+        : 0;
+
+    // Ratchet Peak UP strictly when a NEW HIGHER PEAK is crossed while active in W1-W4
+    const crossedNewPeak =
+      (entry.side === 'CE' && candidatePeak > entry.bestPrice) ||
+      (entry.side === 'PE' && candidatePeak < entry.bestPrice) ||
+      peakMovePct > entry.bestMovePct;
+
+    if (crossedNewPeak) {
+      entry.bestMovePct = round2(Math.max(0, peakMovePct));
+      entry.bestPrice = candidatePeak;
+      entry.currentPrice = candidatePeak;
+      entry.currentMovePct = entry.bestMovePct;
+      entry.peakPriceTimeIst = timeIst ?? getIstClock().timeIst;
       changed = true;
     }
 
-    if (directionalMovePct > entry.bestMovePct) {
-      entry.bestMovePct = round2(directionalMovePct);
-      entry.bestPrice = liveLtp;
-      changed = true;
-    }
-    if (directionalMovePct < entry.worstMovePct) {
-      entry.worstMovePct = round2(directionalMovePct);
-      entry.worstPrice = liveLtp;
+    if (
+      (entry.side === 'CE' && candidateWorst < entry.worstPrice) ||
+      (entry.side === 'PE' && candidateWorst > entry.worstPrice) ||
+      worstMovePct < entry.worstMovePct
+    ) {
+      entry.worstMovePct = round2(Math.min(0, worstMovePct));
+      entry.worstPrice = candidateWorst;
       changed = true;
     }
 
@@ -363,7 +524,7 @@ export class W1W4DailyRecorder {
       entry.levelGuyRoomPts = liveRow.liveRoomPoints;
     }
 
-    // Price option strictly for the LOCKED entry strike & side using calibrated live IV
+    // Recompute Peak Option Value & Peak 1-Lot Profit on the locked entry strike
     if (this.recomputeLockedOptionMetrics(entry, liveRow)) {
       changed = true;
     }
@@ -431,16 +592,16 @@ export class W1W4DailyRecorder {
       clock.minutesOfDay >= MARKET_OPEN_MIN && clock.minutesOfDay <= MARKET_CLOSE_MIN;
 
     let state: W1W4RecorderStatus['state'] = 'RECORDING';
-    let reason = 'Recording real W1–W4 entries live (09:15–15:30 IST).';
+    let reason = 'Recording live W1–W4, GOLD & Alerts (09:08–15:30 IST).';
 
     if (!isTradingDay) {
       state = 'PAUSED_WEEKEND_OR_HOLIDAY';
       reason = clock.isHoliday
         ? `Paused — NSE market holiday (${clock.dateIso}).`
-        : 'Paused — weekend (records Monday–Friday 09:15–15:30 IST).';
+        : 'Paused — weekend (records Monday–Friday 09:08–15:30 IST).';
     } else if (!isMarketHours) {
       state = 'PAUSED_OUTSIDE_HOURS';
-      reason = `Paused outside NSE hours (${clock.timeIst} IST · records 09:15–15:30 IST).`;
+      reason = `Paused outside NSE hours (${clock.timeIst} IST · records 09:08–15:30 IST).`;
     } else if (!snapshot || snapshot.realPriceCount === 0) {
       state = 'PAUSED_NO_REAL_DATA';
       reason = 'Paused — waiting for real live NSE quotes (simulated stocks are never recorded).';
@@ -491,7 +652,8 @@ export class W1W4DailyRecorder {
     }
 
     const realStocks = snapshot.stocks.filter((s) => s.isLiveSynced);
-    if (realStocks.length === 0) {
+    // Hydration guard: wait until live NSE batch is populated (>=80 live stocks) so partial cold-start ticks never corrupt W1-W4 records
+    if (realStocks.length < 80) {
       this.lastSampleMs = null;
       return;
     }
@@ -505,20 +667,16 @@ export class W1W4DailyRecorder {
     const wallMap = computeWallAllocation(realStocks);
     const realBySymbol = new Map<string, StockAnalyticsRow>();
     for (const s of realStocks) realBySymbol.set(s.symbol, s);
+    const sectorByIdx = new Map(snapshot.sectorIndices.map((sec) => [sec.indexName, sec]));
+    const sectorByName = new Map(snapshot.sectorIndices.map((sec) => [sec.sector, sec]));
 
     let changed = false;
 
-    // 1. Update every existing tracked symbol+side (even after it exits W1-W4, keep tracking best/worst move!)
+    // 1. Update ONLY stocks currently ACTIVE inside W1-W4 (window-scoped peak tracking — NOT whole-day post-exit!)
     for (const entry of this.entries.values()) {
       const liveRow = realBySymbol.get(entry.symbol);
       const seat = wallMap.get(entry.symbol);
       const seatMatchesSide = Boolean(seat && seat.row.side === entry.side);
-
-      if (liveRow) {
-        if (this.applyLivePriceToEntry(entry, liveRow, clock.timeIst)) {
-          changed = true;
-        }
-      }
 
       if (seat && seatMatchesSide) {
         const wasActive = entry.active;
@@ -527,8 +685,20 @@ export class W1W4DailyRecorder {
         entry.exitTimeIst = null;
         entry.currentWindow = seat.window;
         entry.lastSeenIst = clock.timeIst;
+
+        if (liveRow) {
+          if (this.applyLivePriceToEntry(entry, liveRow, clock.timeIst)) {
+            changed = true;
+          }
+        }
         if (!entry.windowEntryTimes) {
           entry.windowEntryTimes = { [entry.firstWindow]: entry.entryTimeIst };
+        }
+        if (!entry.windowLatestEntryTimes) {
+          entry.windowLatestEntryTimes = { ...entry.windowEntryTimes };
+        }
+        if (!entry.windowTimeline) {
+          entry.windowTimeline = [{ window: entry.firstWindow, timeIst: entry.entryTimeIst, spotPrice: entry.entryPrice }];
         }
         if (!entry.windowEntryTimes[seat.window]) {
           entry.windowEntryTimes[seat.window] = clock.timeIst;
@@ -536,10 +706,25 @@ export class W1W4DailyRecorder {
         if (!wasActive) {
           entry.reEntryCount = (entry.reEntryCount ?? 0) + 1;
           entry.currentWindowSinceIst = clock.timeIst;
+          entry.windowLatestEntryTimes[seat.window] = clock.timeIst;
+          entry.windowTimeline.push({
+            window: seat.window,
+            timeIst: clock.timeIst,
+            spotPrice: liveRow ? round2(liveRow.ltp) : entry.bestPrice,
+          });
         } else if (prevWindow !== seat.window) {
           entry.currentWindowSinceIst = clock.timeIst;
+          entry.windowLatestEntryTimes[seat.window] = clock.timeIst;
+          entry.windowTimeline.push({
+            window: seat.window,
+            timeIst: clock.timeIst,
+            spotPrice: liveRow ? round2(liveRow.ltp) : entry.bestPrice,
+          });
         } else if (!entry.currentWindowSinceIst) {
           entry.currentWindowSinceIst = entry.windowEntryTimes[seat.window] ?? entry.entryTimeIst;
+        }
+        if (entry.windowTimeline.length > 24) {
+          entry.windowTimeline = entry.windowTimeline.slice(-24);
         }
         if (!entry.windowsVisited.includes(seat.window)) {
           entry.windowsVisited.push(seat.window);
@@ -555,6 +740,7 @@ export class W1W4DailyRecorder {
         }
         changed = true;
       } else if (entry.active) {
+        // Exited W1-W4: freeze recorded peak value & peak profit — do NOT overwrite after exit!
         entry.active = false;
         entry.currentWindow = null;
         entry.currentWindowSinceIst = null;
@@ -575,6 +761,18 @@ export class W1W4DailyRecorder {
     }
 
     if (secSinceOpen >= OPENING_WARMUP_SEC) {
+      // Detect mid-day server start: if no morning entries exist yet and clock is past 09:20,
+      // anchor new entries to their earlier real detection time (e.g. 09:15:00) so we never show 12:16 for a 09:15 stock.
+      let earliestExistingIst: string | null = null;
+      for (const e of this.entries.values()) {
+        if (!earliestExistingIst || e.entryTimeIst < earliestExistingIst) {
+          earliestExistingIst = e.entryTimeIst;
+        }
+      }
+      const isMiddayBootWindow =
+        clock.timeIst >= '09:20:00' &&
+        (!earliestExistingIst || earliestExistingIst >= '09:20:00');
+
       for (const [symbol, seat] of wallMap.entries()) {
         const r = seat.row;
         const key = this.entryKey(symbol, r.side);
@@ -585,6 +783,71 @@ export class W1W4DailyRecorder {
         if (seenCount < MIN_CONFIRM_TICKS) continue;
         this.pendingSeatTicks.delete(key);
 
+        const earlierPosDet =
+          isValidMarketTimeIst(r.positionalPriority?.detectedAtIst) &&
+          r.positionalPriority!.detectedAtIst! < clock.timeIst
+            ? r.positionalPriority!.detectedAtIst!
+            : isValidMarketTimeIst(r.strictConfluence?.m5StreakFirstAppearedIst) &&
+              r.strictConfluence!.m5StreakFirstAppearedIst! < clock.timeIst
+            ? r.strictConfluence!.m5StreakFirstAppearedIst!
+            : isMiddayBootWindow
+            ? marketEngine.findEarliestBreakoutBarIst(symbol, clock.dateIso, r.side)
+            : null;
+        const effectiveEntryTimeIst =
+          isMiddayBootWindow && earlierPosDet && earlierPosDet < clock.timeIst
+            ? earlierPosDet
+            : clock.timeIst;
+        const effectiveEntryMinutes = parseIstMinutes(effectiveEntryTimeIst, clock.minutesOfDay);
+        const bootBarStats =
+          isMiddayBootWindow && effectiveEntryTimeIst < clock.timeIst
+            ? marketEngine.getIntradayBarStats(symbol, clock.dateIso, r.side, effectiveEntryTimeIst)
+            : null;
+        const effectiveEntryPrice = bootBarStats
+          ? round2(bootBarStats.entryPrice)
+          : isMiddayBootWindow && effectiveEntryTimeIst <= '09:16:00' && r.openPrice > 0
+          ? round2(r.openPrice)
+          : round2(r.ltp);
+        const effectiveAtmStrike = bootBarStats
+          ? Math.round(effectiveEntryPrice / bootBarStats.strikeStep) * bootBarStats.strikeStep
+          : r.option.strike;
+        const initialPeakSpot = bootBarStats
+          ? round2(bootBarStats.peakPrice)
+          : round2(
+              r.side === 'CE'
+                ? Math.max(effectiveEntryPrice, r.ltp)
+                : Math.min(effectiveEntryPrice, r.ltp)
+            );
+        const initialWorstSpot = bootBarStats
+          ? round2(bootBarStats.worstPrice)
+          : effectiveEntryPrice;
+        const initialPeakTimeIst = bootBarStats ? bootBarStats.peakTimeIst : clock.timeIst;
+        const initialPeakMovePct =
+          effectiveEntryPrice > 0
+            ? round2(
+                Math.max(
+                  0,
+                  ((r.side === 'CE'
+                    ? initialPeakSpot - effectiveEntryPrice
+                    : effectiveEntryPrice - initialPeakSpot) /
+                    effectiveEntryPrice) *
+                    100
+                )
+              )
+            : 0;
+        const initialWorstMovePct =
+          effectiveEntryPrice > 0
+            ? round2(
+                Math.min(
+                  0,
+                  ((r.side === 'CE'
+                    ? initialWorstSpot - effectiveEntryPrice
+                    : effectiveEntryPrice - initialWorstSpot) /
+                    effectiveEntryPrice) *
+                    100
+                )
+              )
+            : 0;
+
         const entryFromOpenPct =
           r.openPrice > 0
             ? round2(
@@ -593,6 +856,16 @@ export class W1W4DailyRecorder {
             : 0;
         const lgValidAtEntry =
           r.roomStatus === 'ROOM_AVAILABLE' && (r.liveRoomPoints ?? 0) >= r.minRoomRequired;
+        const secMeta =
+          (r.sectorIndex ? sectorByIdx.get(r.sectorIndex) : undefined) ??
+          sectorByName.get(r.sector);
+        const dirRankNum = r.side === 'CE' ? secMeta?.ceRank ?? null : secMeta?.peRank ?? null;
+        const entrySectorRank = dirRankNum !== null ? `${r.side} #${dirRankNum}` : null;
+        const entrySectorRank1SinceIst =
+          dirRankNum === 1 ? secMeta?.becameRank1AtIst ?? null : null;
+        const entrySwingCoil = r.swingCoil
+          ? `${r.swingCoil.scoreOf4}/4 ${r.swingCoil.triggeredLive ? 'TRIGGERED' : r.swingCoil.tier === 'READY_4_OF_4' ? 'READY' : 'COIL'}`
+          : 'NONE';
 
         const entry: W1W4RecordEntry = {
           date: clock.dateIso,
@@ -601,29 +874,32 @@ export class W1W4DailyRecorder {
           liveSide: r.side,
           tier: r.tier,
           sector: r.sector,
-          entryTimeIst: clock.timeIst,
-          entryMinutesOfDay: clock.minutesOfDay,
+          entryTimeIst: effectiveEntryTimeIst,
+          entryMinutesOfDay: effectiveEntryMinutes,
           exitTimeIst: null,
           active: true,
           currentWindow: seat.window,
           firstWindow: seat.window,
           windowsVisited: [seat.window],
-          windowEntryTimes: { [seat.window]: clock.timeIst },
-          currentWindowSinceIst: clock.timeIst,
+          windowEntryTimes: { [seat.window]: effectiveEntryTimeIst },
+          windowLatestEntryTimes: { [seat.window]: effectiveEntryTimeIst },
+          windowTimeline: [{ window: seat.window, timeIst: effectiveEntryTimeIst, spotPrice: effectiveEntryPrice }],
+          currentWindowSinceIst: effectiveEntryTimeIst,
           reEntryCount: 0,
           minutesInW1: 0,
           minutesInW2: 0,
           minutesInW3: 0,
           minutesInW4: 0,
           totalMinutes: 0,
-          entryPrice: round2(r.ltp),
-          currentPrice: round2(r.ltp),
-          bestPrice: round2(r.ltp),
-          worstPrice: round2(r.ltp),
-          bestMovePct: 0,
-          worstMovePct: 0,
-          currentMovePct: 0,
-          entryGapPct: round2(r.liveChangePct),
+          entryPrice: effectiveEntryPrice,
+          currentPrice: initialPeakSpot,
+          bestPrice: initialPeakSpot,
+          worstPrice: initialWorstSpot,
+          bestMovePct: initialPeakMovePct,
+          worstMovePct: initialWorstMovePct,
+          currentMovePct: initialPeakMovePct,
+          peakPriceTimeIst: initialPeakTimeIst,
+          entryGapPct: round2(r.gapPct),
           entryFromOpenPct,
           entryPinchHold: r.pinchHold,
           entryPriority: r.priority,
@@ -644,17 +920,33 @@ export class W1W4DailyRecorder {
           levelGuyValid: lgValidAtEntry,
           levelGuyTargetSource: r.targetSource,
           levelGuyRoomPts: r.liveRoomPoints,
-          atmStrike: r.option.strike,
+          atmStrike: effectiveAtmStrike,
           lotSize: r.lotSize,
           entryIvPct: r.option.ivPct,
           atmOptionEntryEst: round2(r.option.ltp),
           atmOptionCurrentEst: round2(r.option.ltp),
           atmOptionBestEst: round2(r.option.ltp),
+          atmOptionWorstEst: round2(r.option.ltp),
           optionPnlPerShare: 0,
           optionPnlPct: 0,
+          peakOptionPnlPerShare: 0,
+          peakOptionPnlPct: 0,
           estLotPnlRs: 0,
           bestEstLotPnlRs: 0,
+          maxDrawdownLotPnlRs: 0,
           optionPricingModelVersion: OPTION_PRICING_MODEL_VERSION,
+          optionPriceSource: 'ESTIMATED_BS',
+          entrySectorRank,
+          entrySectorRank1SinceIst,
+          entrySwingCoil,
+          entryDailyRsi6: r.strictConfluence ? round2(r.strictConfluence.rsi6Daily) : null,
+          entryRsi15m: r.mtfRsi['15m'] ? round2(r.mtfRsi['15m'].rsi14) : null,
+          entryH1OptRsi5: r.positionalPriority ? round2(r.positionalPriority.rsi5_1hOpt) : null,
+          entryTurnoverCr: round2(r.turnoverCr),
+          entryRvolPercentile: r.positionalPriority?.rvolPercentile ?? null,
+          entryTurnoverPercentile: r.positionalPriority?.turnoverPercentile ?? null,
+          entrySupertrendAligned: r.positionalPriority?.dailyTrendChecks.supertrendAligned ?? null,
+          entryOptionAboveR1: r.positionalPriority?.optionAbovePivotR1 ?? null,
           lastSeenIst: clock.timeIst,
         };
         this.recomputeLockedOptionMetrics(entry, r);
@@ -690,6 +982,166 @@ export class W1W4DailyRecorder {
     return this.lastStatus;
   }
 
+  private reconcileSessionEntryWithLive(
+    rawEntry: W1W4RecordEntry,
+    liveRow: StockAnalyticsRow | undefined,
+    isMiddayBootSession: boolean,
+    liveSeatWindow: W1W4WindowId | null
+  ): W1W4RecordEntry {
+    const entry: W1W4RecordEntry = {
+      ...rawEntry,
+      windowEntryTimes: {
+        ...(rawEntry.windowEntryTimes ?? { [rawEntry.firstWindow]: rawEntry.entryTimeIst }),
+      },
+      windowLatestEntryTimes: {
+        ...(rawEntry.windowLatestEntryTimes ??
+          rawEntry.windowEntryTimes ?? { [rawEntry.firstWindow]: rawEntry.entryTimeIst }),
+      },
+      windowsVisited: [...(rawEntry.windowsVisited ?? [rawEntry.firstWindow])],
+      windowTimeline: rawEntry.windowTimeline ? [...rawEntry.windowTimeline] : undefined,
+    };
+
+    const sameSideLive = Boolean(liveRow && liveRow.side === entry.side);
+
+    if (sameSideLive && liveRow?.positionalPriority) {
+      if (
+        liveRow.positionalPriority.isGoldHighlight ||
+        liveRow.positionalPriority.tier === 'HIGH_PRIORITY'
+      ) {
+        entry.positionalTier = 'HIGH_PRIORITY';
+      } else if (!entry.positionalTier) {
+        entry.positionalTier = liveRow.positionalPriority.tier;
+      }
+    }
+
+    // Resolve single canonical immutable detection time per stock so Sector, IMP, Candles,
+    // W1-W4 cards, Daily Records, and Option Charts ALWAYS show the exact same time:
+    // 1. Canonical liveRow.firstDetectedAtIst (when same-side live row exists)
+    // 2. Fallback for mid-day boot sessions without liveRow: earliest real 5m NSE breakout bar
+    let effectiveDetTime = entry.entryTimeIst;
+    const liveCanonicalDet =
+      sameSideLive && isValidMarketTimeIst(liveRow?.firstDetectedAtIst)
+        ? liveRow!.firstDetectedAtIst!
+        : null;
+
+    if (liveCanonicalDet) {
+      effectiveDetTime = liveCanonicalDet;
+    } else if (isMiddayBootSession) {
+      const posDet =
+        sameSideLive &&
+        isValidMarketTimeIst(liveRow?.positionalPriority?.detectedAtIst) &&
+        liveRow!.positionalPriority!.detectedAtIst! < entry.entryTimeIst
+          ? liveRow!.positionalPriority!.detectedAtIst!
+          : null;
+      const m5Det =
+        sameSideLive &&
+        isValidMarketTimeIst(liveRow?.strictConfluence?.m5StreakFirstAppearedIst) &&
+        liveRow!.strictConfluence!.m5StreakFirstAppearedIst! < entry.entryTimeIst
+          ? liveRow!.strictConfluence!.m5StreakFirstAppearedIst!
+          : null;
+      const barBreakDet = marketEngine.findEarliestBreakoutBarIst(
+        entry.symbol,
+        entry.date,
+        entry.side
+      );
+      const validBarBreakDet =
+        isValidMarketTimeIst(barBreakDet) && barBreakDet < entry.entryTimeIst
+          ? barBreakDet
+          : null;
+
+      const resolvedDet = posDet ?? m5Det ?? validBarBreakDet;
+      if (resolvedDet) {
+        effectiveDetTime = resolvedDet;
+      }
+    }
+
+    // Always sync entryTimeIst and EVERY visited window timestamp to effectiveDetTime so
+    // stale mid-day boot times (12:16/12:35) or differing W1-W4 window times never diverge.
+    entry.entryTimeIst = effectiveDetTime;
+    entry.entryMinutesOfDay = parseIstMinutes(effectiveDetTime, entry.entryMinutesOfDay);
+    entry.currentWindowSinceIst = effectiveDetTime;
+    for (const wKey of Object.keys(entry.windowEntryTimes ?? {}) as W1W4WindowId[]) {
+      entry.windowEntryTimes![wKey] = effectiveDetTime;
+    }
+    for (const wKey of Object.keys(entry.windowLatestEntryTimes ?? {}) as W1W4WindowId[]) {
+      entry.windowLatestEntryTimes![wKey] = effectiveDetTime;
+    }
+    if (entry.windowEntryTimes) {
+      entry.windowEntryTimes[entry.firstWindow] = effectiveDetTime;
+      if (liveSeatWindow) {
+        entry.windowEntryTimes[liveSeatWindow] = effectiveDetTime;
+      }
+    }
+    if (entry.windowLatestEntryTimes) {
+      entry.windowLatestEntryTimes[entry.firstWindow] = effectiveDetTime;
+      if (liveSeatWindow) {
+        entry.windowLatestEntryTimes[liveSeatWindow] = effectiveDetTime;
+      }
+    }
+    if (entry.windowTimeline && entry.windowTimeline.length > 0) {
+      entry.windowTimeline = entry.windowTimeline.map((tl) => ({
+        ...tl,
+        timeIst: effectiveDetTime,
+      }));
+    }
+
+    // Compute exact Entry, Post-Entry Peak (High for CE / Low for PE), Peak Time, Worst (Low/High),
+    // and ATM Strike directly from real NSE 5-minute intraday OHLC candles!
+    const barStats = marketEngine.getIntradayBarStats(
+      entry.symbol,
+      entry.date,
+      entry.side,
+      effectiveDetTime
+    );
+
+    let recalcStrikeAndIv = false;
+    if (barStats) {
+      if (isMiddayBootSession) {
+        entry.entryPrice = round2(barStats.entryPrice);
+        entry.atmStrike =
+          Math.round(entry.entryPrice / barStats.strikeStep) * barStats.strikeStep;
+        entry.bestPrice = round2(barStats.peakPrice);
+        entry.worstPrice = round2(barStats.worstPrice);
+        entry.peakPriceTimeIst = barStats.peakTimeIst;
+        recalcStrikeAndIv = true;
+      } else {
+        // Normal full-day session: validate peak/worst against real post-entry 5m candles
+        // so impossible pre-entry highs/lows or inverted worstPrice can NEVER appear.
+        if (
+          entry.side === 'CE' &&
+          (entry.worstPrice > entry.entryPrice || entry.worstPrice <= 0)
+        ) {
+          entry.worstPrice = round2(barStats.worstPrice);
+        } else if (
+          entry.side === 'PE' &&
+          (entry.worstPrice < entry.entryPrice || entry.worstPrice <= 0)
+        ) {
+          entry.worstPrice = round2(barStats.worstPrice);
+        }
+        if (liveSeatWindow) {
+          const crossed =
+            (entry.side === 'CE' && barStats.peakPrice > entry.bestPrice) ||
+            (entry.side === 'PE' && barStats.peakPrice < entry.bestPrice);
+          if (crossed) {
+            entry.bestPrice = round2(barStats.peakPrice);
+            entry.peakPriceTimeIst = barStats.peakTimeIst;
+          }
+        }
+        // Clamp any corrupted peak that exceeded the real post-entry bar range
+        if (entry.side === 'CE' && entry.bestPrice > barStats.peakPrice * 1.002) {
+          entry.bestPrice = round2(barStats.peakPrice);
+          entry.peakPriceTimeIst = barStats.peakTimeIst;
+        } else if (entry.side === 'PE' && entry.bestPrice < barStats.peakPrice * 0.998) {
+          entry.bestPrice = round2(barStats.peakPrice);
+          entry.peakPriceTimeIst = barStats.peakTimeIst;
+        }
+      }
+    }
+
+    this.recomputeLockedOptionMetrics(entry, liveRow, recalcStrikeAndIv);
+    return entry;
+  }
+
   public getDayResponse(dateIso: string | undefined, snapshot: MarketSnapshotResponse | null): W1W4DayResponse {
     const targetDate =
       dateIso && /^\d{4}-\d{2}-\d{2}$/.test(dateIso) ? dateIso : this.activeDateIso;
@@ -697,23 +1149,55 @@ export class W1W4DailyRecorder {
     const map = isToday ? this.entries : this.loadDayFromDisk(targetDate);
 
     const liveBySymbol = new Map<string, StockAnalyticsRow>();
-    if (isToday && snapshot) {
-      for (const s of snapshot.stocks) {
-        if (s.isLiveSynced) liveBySymbol.set(s.symbol, s);
+    const liveWall = new Map<string, { window: W1W4WindowId; row: StockAnalyticsRow }>();
+    if (snapshot) {
+      const realStocks = snapshot.stocks.filter((s) => s.isLiveSynced);
+      for (const s of realStocks) liveBySymbol.set(s.symbol, s);
+      for (const [sym, seat] of computeWallAllocation(realStocks).entries()) {
+        liveWall.set(sym, seat);
       }
     }
 
+    // Check if the latest saved session is the session backing snapshot (today OR weekend/after-hours latest saved session)
+    const availableDates = this.getAvailableDates();
+    const latestSavedWithData = availableDates.find((d) => {
+      const m = d === this.activeDateIso ? this.entries : this.loadDayFromDisk(d);
+      return m.size > 0;
+    });
+    const isLiveOrLatestSession = isToday || targetDate === latestSavedWithData;
+
+    const rawEntries = Array.from(map.values());
+    const earliestEntryIst =
+      rawEntries.length > 0
+        ? rawEntries.reduce(
+            (min, e) => (e.entryTimeIst < min ? e.entryTimeIst : min),
+            rawEntries[0].entryTimeIst
+          )
+        : null;
+    const isMiddayBootSession = Boolean(earliestEntryIst && earliestEntryIst >= '09:20:00');
+
     let updatedToday = false;
-    const records = Array.from(map.values())
+    const records = rawEntries
       .map((entry) => {
         const liveRow = liveBySymbol.get(entry.symbol);
-        if (isToday && liveRow) {
+        const liveSeat = liveWall.get(entry.symbol);
+        const liveSeatWin =
+          liveSeat && liveSeat.row.side === entry.side ? liveSeat.window : null;
+        if (isToday && liveRow && entry.active) {
           if (this.applyLivePriceToEntry(entry, liveRow)) {
             updatedToday = true;
           }
-        } else {
-          this.recomputeLockedOptionMetrics(entry);
+          return entry;
         }
+        if (isLiveOrLatestSession && liveRow) {
+          return this.reconcileSessionEntryWithLive(
+            entry,
+            liveRow,
+            isMiddayBootSession,
+            liveSeatWin
+          );
+        }
+        this.recomputeLockedOptionMetrics(entry);
         return entry;
       })
       .sort((a, b) => a.entryTimeIst.localeCompare(b.entryTimeIst));
@@ -725,7 +1209,7 @@ export class W1W4DailyRecorder {
     return {
       date: targetDate,
       status: this.getStatus(snapshot),
-      availableDates: this.getAvailableDates(),
+      availableDates,
       records,
     };
   }
@@ -754,10 +1238,18 @@ export class W1W4DailyRecorder {
       'Side',
       'Tier',
       'Sector',
+      'Sector Rank',
+      'Sector #1 Since (IST)',
       'First Window',
       'Current Window',
       'Windows Visited',
       'Entry Time (IST)',
+      'W1 First Time (IST)',
+      'W2 First Time (IST)',
+      'W3 First Time (IST)',
+      'W4 First Time (IST)',
+      'Latest Re-Entry Time (IST)',
+      'Re-Entries',
       'Exit Time (IST)',
       'Status',
       'W1 Min',
@@ -765,30 +1257,49 @@ export class W1W4DailyRecorder {
       'W3 Min',
       'W4 Min',
       'Total Min',
+      'Sub-1m Flicker',
+      'Swing Coil',
+      'Opening Gap %',
+      'Post-Open Move %',
+      'Daily RSI(6)',
+      '15m RSI(14)',
+      '1H Opt RSI(5)',
+      'SuperTrend Aligned',
+      'Option > R1',
       'Entry Price',
-      'Current Price',
-      'Best Move %',
-      'Worst Move %',
-      'Current Move %',
+      'Peak Price (MFE)',
+      'Peak Time (IST)',
+      'Worst Price (MAE)',
+      'Peak Move % (MFE)',
+      'Worst Move % (MAE)',
       'Entry RVOL',
       'Peak RVOL',
+      'RVOL Percentile',
+      'Turnover (Cr)',
+      'Turnover Percentile',
       'Level Guy Valid',
       'Level Guy Source',
       'Level Guy Room Pts',
       'ATM Strike',
       'Lot Size',
       'ATM Opt Entry (Est)',
-      'ATM Opt Current (Est)',
-      'ATM Opt Best (Est)',
-      'Opt P&L / Sh (Rs)',
-      'Opt P&L (%)',
-      'Est 1-Lot P&L (Rs)',
-      'Best 1-Lot P&L (Rs)',
+      'ATM Opt Peak (Est)',
+      'ATM Opt Worst (Est)',
+      'Option Price Source',
+      'Peak Opt Gain / Sh (Rs)',
+      'Peak Opt Gain (%)',
+      'Peak 1-Lot Profit (Rs)',
+      'Max DD 1-Lot P&L (Rs)',
     ];
 
     const lines = [headers.map(csvCell).join(',')];
     for (const r of rows) {
       this.recomputeLockedOptionMetrics(r);
+      const wt = r.windowEntryTimes ?? { [r.firstWindow]: r.entryTimeIst };
+      const latestReEntry =
+        r.currentWindowSinceIst && r.currentWindowSinceIst !== r.entryTimeIst
+          ? r.currentWindowSinceIst
+          : '';
       lines.push(
         [
           r.date,
@@ -796,10 +1307,18 @@ export class W1W4DailyRecorder {
           r.side,
           r.tier,
           r.sector,
+          r.entrySectorRank ?? '',
+          r.entrySectorRank1SinceIst ?? '',
           r.firstWindow,
           r.currentWindow ?? 'EXITED',
           r.windowsVisited.join(' / '),
           r.entryTimeIst,
+          wt.W1 ?? '',
+          wt.W2 ?? '',
+          wt.W3 ?? '',
+          wt.W4 ?? '',
+          latestReEntry,
+          r.reEntryCount ?? 0,
           r.exitTimeIst ?? 'ACTIVE',
           r.active ? 'IN WALL' : 'EXITED',
           r.minutesInW1.toFixed(1),
@@ -807,25 +1326,39 @@ export class W1W4DailyRecorder {
           r.minutesInW3.toFixed(1),
           r.minutesInW4.toFixed(1),
           r.totalMinutes.toFixed(1),
+          !r.active && r.totalMinutes < 1.0 ? 'YES' : 'NO',
+          r.entrySwingCoil ?? '',
+          r.entryGapPct !== undefined ? r.entryGapPct.toFixed(2) : '',
+          r.entryFromOpenPct !== undefined ? r.entryFromOpenPct.toFixed(2) : '',
+          r.entryDailyRsi6 != null ? r.entryDailyRsi6.toFixed(1) : '',
+          r.entryRsi15m != null ? r.entryRsi15m.toFixed(1) : '',
+          r.entryH1OptRsi5 != null ? r.entryH1OptRsi5.toFixed(1) : '',
+          r.entrySupertrendAligned === true ? 'YES' : r.entrySupertrendAligned === false ? 'NO' : '',
+          r.entryOptionAboveR1 === true ? 'YES' : r.entryOptionAboveR1 === false ? 'NO' : '',
           r.entryPrice.toFixed(2),
-          r.currentPrice.toFixed(2),
+          r.bestPrice.toFixed(2),
+          r.peakPriceTimeIst ?? r.entryTimeIst,
+          r.worstPrice.toFixed(2),
           r.bestMovePct.toFixed(2),
           r.worstMovePct.toFixed(2),
-          r.currentMovePct.toFixed(2),
-          r.entryRvol !== null ? r.entryRvol.toFixed(2) : 'N/A',
-          r.peakRvol !== null ? r.peakRvol.toFixed(2) : 'N/A',
+          r.entryRvol !== null ? r.entryRvol.toFixed(2) : '',
+          r.peakRvol !== null ? r.peakRvol.toFixed(2) : '',
+          r.entryRvolPercentile != null ? r.entryRvolPercentile : '',
+          r.entryTurnoverCr != null ? r.entryTurnoverCr.toFixed(1) : '',
+          r.entryTurnoverPercentile != null ? r.entryTurnoverPercentile : '',
           r.levelGuyValid ? 'YES' : 'NO',
           r.levelGuyTargetSource ?? 'NONE',
           r.levelGuyRoomPts !== null ? r.levelGuyRoomPts.toFixed(2) : '',
           r.atmStrike,
           r.lotSize ?? '',
           r.atmOptionEntryEst.toFixed(2),
-          r.atmOptionCurrentEst.toFixed(2),
           (r.atmOptionBestEst ?? r.atmOptionCurrentEst).toFixed(2),
-          (r.optionPnlPerShare ?? 0).toFixed(2),
-          (r.optionPnlPct ?? 0).toFixed(2),
-          r.estLotPnlRs ?? 0,
-          r.bestEstLotPnlRs ?? 0,
+          (r.atmOptionWorstEst ?? r.atmOptionEntryEst).toFixed(2),
+          r.optionPriceSource ?? 'ESTIMATED_BS',
+          (r.peakOptionPnlPerShare ?? r.optionPnlPerShare ?? 0).toFixed(2),
+          (r.peakOptionPnlPct ?? r.optionPnlPct ?? 0).toFixed(2),
+          r.bestEstLotPnlRs ?? r.estLotPnlRs ?? 0,
+          r.maxDrawdownLotPnlRs ?? 0,
         ]
           .map(csvCell)
           .join(',')
@@ -856,10 +1389,75 @@ export class W1W4DailyRecorder {
 
   public getLiveTimingResponse(snapshot: MarketSnapshotResponse | null): W1W4LiveTimingResponse {
     const clock = getIstClock();
-    const dayResp = this.getDayResponse(this.activeDateIso, snapshot);
+    let targetDate = this.activeDateIso;
+    let dayResp = this.getDayResponse(targetDate, snapshot);
+    let isLatestSessionFallback = false;
+
+    // On weekends / post-midnight / pre-open before today's first tick, auto-load the latest recorded trading session
+    if (dayResp.records.length === 0) {
+      const available = this.getAvailableDates();
+      for (const d of available) {
+        if (d === this.activeDateIso) continue;
+        const candidate = this.getDayResponse(d, snapshot);
+        if (candidate.records.length > 0) {
+          targetDate = d;
+          dayResp = candidate;
+          isLatestSessionFallback = true;
+          break;
+        }
+      }
+    }
+
     const bySymbolSide: Record<string, W1W4LiveTimingItem> = {};
     for (const r of dayResp.records) {
       const key = this.entryKey(r.symbol, r.side);
+      const windowEntryTimes: Partial<Record<W1W4WindowId, string>> = {
+        [r.firstWindow]: r.entryTimeIst,
+        ...(r.windowEntryTimes ?? {}),
+      };
+      const windowLatestEntryTimes: Partial<Record<W1W4WindowId, string>> = {
+        ...windowEntryTimes,
+        ...(r.windowLatestEntryTimes ?? {}),
+      };
+      if (r.currentWindow && r.currentWindowSinceIst) {
+        windowLatestEntryTimes[r.currentWindow] = r.currentWindowSinceIst;
+      }
+
+      // Build chronological per-window transition timeline (supports older saved JSONs too)
+      let windowTimeline: W1W4WindowTransitionItem[] =
+        r.windowTimeline && r.windowTimeline.length > 0
+          ? r.windowTimeline
+          : (Object.entries(windowEntryTimes) as Array<[W1W4WindowId, string]>)
+              .filter(([, t]) => Boolean(t))
+              .sort((a, b) => a[1].localeCompare(b[1]))
+              .map(([win, timeIst]) => ({ window: win, timeIst }));
+
+      // If current window was re-entered later than its first entry, append the latest re-entry transition
+      if (
+        r.currentWindow &&
+        r.currentWindowSinceIst &&
+        (!r.windowTimeline || r.windowTimeline.length === 0)
+      ) {
+        const lastTl = windowTimeline[windowTimeline.length - 1];
+        if (!lastTl || lastTl.window !== r.currentWindow || lastTl.timeIst !== r.currentWindowSinceIst) {
+          windowTimeline = [
+            ...windowTimeline,
+            { window: r.currentWindow, timeIst: r.currentWindowSinceIst },
+          ];
+        }
+      }
+
+      const peakPnl = Math.max(0, r.bestEstLotPnlRs ?? r.estLotPnlRs ?? 0);
+      const peakOpt = round2(r.atmOptionBestEst ?? r.atmOptionCurrentEst);
+      const peakOptPct =
+        r.peakOptionPnlPct ??
+        (r.atmOptionEntryEst > 0
+          ? round2(((peakOpt - r.atmOptionEntryEst) / r.atmOptionEntryEst) * 100)
+          : 0);
+
+      const liveSnapRow = snapshot?.stocks.find((s) => s.symbol === r.symbol);
+      const optStats = marketEngine.getIntradayOptionChartStats(r.symbol, targetDate, r.side);
+
       bySymbolSide[key] = {
         symbol: r.symbol,
         side: r.side,
@@ -869,17 +1467,162 @@ export class W1W4DailyRecorder {
         currentWindow: r.currentWindow,
         currentWindowSinceIst:
           r.currentWindowSinceIst ??
-          (r.currentWindow ? r.windowEntryTimes?.[r.currentWindow] : undefined) ??
+          (r.currentWindow ? windowEntryTimes[r.currentWindow] : undefined) ??
           r.entryTimeIst,
+        windowEntryTimes,
+        windowLatestEntryTimes,
+        minutesByWindow: {
+          W1: round2(r.minutesInW1 ?? 0),
+          W2: round2(r.minutesInW2 ?? 0),
+          W3: round2(r.minutesInW3 ?? 0),
+          W4: round2(r.minutesInW4 ?? 0),
+        },
+        windowsVisited: r.windowsVisited?.length ? r.windowsVisited : [r.firstWindow],
+        windowTimeline,
         totalMinutes: r.totalMinutes,
         active: r.active,
-        estLotPnlRs: r.estLotPnlRs ?? 0,
-        atmOptionEntryEst: r.atmOptionEntryEst,
-        atmOptionCurrentEst: r.atmOptionCurrentEst,
+        entryPrice: round2(optStats?.spotBottom ?? r.entryPrice),
+        bestPrice: round2(optStats?.spotPeak ?? r.bestPrice),
+        worstPrice: round2(r.worstPrice),
+        dayLow: round2(optStats?.daySpotLow ?? liveSnapRow?.dayLow ?? r.worstPrice),
+        dayHigh: round2(optStats?.daySpotHigh ?? liveSnapRow?.dayHigh ?? r.bestPrice),
+        atmStrike: optStats?.strike ?? r.atmStrike,
+        bestMovePct: round2(optStats?.spotMovePct ?? r.bestMovePct),
+        optBottomTimeIst: optStats?.optBottomTimeIst ?? r.entryTimeIst,
+        peakPriceTimeIst: optStats?.optPeakTimeIst ?? r.peakPriceTimeIst ?? r.entryTimeIst,
+        estLotPnlRs: optStats?.peakLotPnlRs ?? peakPnl,
+        bestEstLotPnlRs: optStats?.peakLotPnlRs ?? peakPnl,
+        peakOptionPnlPct: optStats?.optGainPct ?? peakOptPct,
+        atmOptionEntryEst: round2(optStats?.optBottom ?? r.atmOptionEntryEst),
+        atmOptionCurrentEst: round2(optStats?.optPeak ?? peakOpt),
+        atmOptionBestEst: round2(optStats?.optPeak ?? peakOpt),
+        source: isLatestSessionFallback ? 'SAVED_SESSION' : 'LIVE',
       };
     }
+
+    // Ensure every stock currently seated in live W1-W4 wall has an exact window timing + Option Bottom->Peak Profit entry
+    // backed by the exact same 5-minute Option Chart candles (100% parity with Option Chart).
+    if (snapshot) {
+      const realStocks = snapshot.stocks.filter((s) => s.isLiveSynced);
+      const liveWall = computeWallAllocation(realStocks);
+      for (const [symbol, seat] of liveWall.entries()) {
+        const r = seat.row;
+        const key = this.entryKey(symbol, r.side);
+        const existing = bySymbolSide[key];
+        if (!existing) {
+          const detectedTime =
+            (isValidMarketTimeIst(r.firstDetectedAtIst) ? r.firstDetectedAtIst! : null) ??
+            (isValidMarketTimeIst(r.positionalPriority?.detectedAtIst)
+              ? r.positionalPriority!.detectedAtIst!
+              : null) ??
+            (isValidMarketTimeIst(r.strictConfluence?.m5StreakFirstAppearedIst)
+              ? r.strictConfluence!.m5StreakFirstAppearedIst!
+              : null) ??
+            marketEngine.findEarliestBreakoutBarIst(symbol, targetDate, r.side) ??
+            (isLatestSessionFallback ? '09:15:00' : clock.timeIst);
+          const minOfDay = parseIstMinutes(detectedTime, clock.minutesOfDay);
+          const optStats = marketEngine.getIntradayOptionChartStats(symbol, targetDate, r.side);
+
+          const entrySpot = optStats
+            ? round2(optStats.spotBottom)
+            : r.side === 'CE'
+            ? round2(r.dayLow > 0 ? r.dayLow : r.openPrice)
+            : round2(r.dayHigh > 0 ? r.dayHigh : r.openPrice);
+          const peakSpot = optStats
+            ? round2(optStats.spotPeak)
+            : r.side === 'CE'
+            ? round2(Math.max(entrySpot, r.ltp, r.dayHigh || r.ltp))
+            : round2(Math.min(entrySpot, r.ltp, r.dayLow > 0 ? r.dayLow : r.ltp));
+          const worstSpot = optStats
+            ? round2(r.side === 'CE' ? optStats.daySpotLow : optStats.daySpotHigh)
+            : entrySpot;
+          const peakTimeIst = optStats ? optStats.optPeakTimeIst : detectedTime;
+          const bottomTimeIst = optStats ? optStats.optBottomTimeIst : detectedTime;
+          const entryAtmStrike = optStats ? optStats.strike : r.option.strike;
+          const peakMovePct = optStats
+            ? optStats.spotMovePct
+            : entrySpot > 0
+            ? round2(
+                Math.max(
+                  0,
+                  ((r.side === 'CE' ? peakSpot - entrySpot : entrySpot - peakSpot) / entrySpot) *
+                    100
+                )
+              )
+            : 0;
+
+          let optEntry = optStats ? optStats.optBottom : Math.max(0.25, round2(r.option.ltp));
+          let optPeak = optStats ? optStats.optPeak : optEntry;
+          let peakLotPnl = optStats ? optStats.peakLotPnlRs : 0;
+          let peakOptPct = optStats ? optStats.optGainPct : 0;
+
+          if (!optStats) {
+            const qEntry = marketEngine.estimateOptionPriceForSymbol(
+              symbol,
+              entrySpot,
+              entryAtmStrike,
+              r.side,
+              r.option.ivPct
+            );
+            const qPeak = marketEngine.estimateOptionPriceForSymbol(
+              symbol,
+              peakSpot,
+              entryAtmStrike,
+              r.side,
+              qEntry.ivPct
+            );
+            optEntry = Math.max(0.25, round2(qEntry.price));
+            optPeak = round2(Math.max(optEntry, qPeak.price));
+            const lot = r.lotSize > 0 ? r.lotSize : qEntry.lotSize;
+            peakLotPnl = Math.max(0, Math.round((optPeak - optEntry) * lot));
+            peakOptPct = optEntry > 0 ? round2(((optPeak - optEntry) / optEntry) * 100) : 0;
+          }
+
+          bySymbolSide[key] = {
+            symbol,
+            side: r.side,
+            firstEntryIst: detectedTime,
+            entryMinutesOfDay: minOfDay,
+            firstWindow: seat.window,
+            currentWindow: seat.window,
+            currentWindowSinceIst: detectedTime,
+            windowEntryTimes: { [seat.window]: detectedTime },
+            windowLatestEntryTimes: { [seat.window]: detectedTime },
+            minutesByWindow: { W1: 0, W2: 0, W3: 0, W4: 0 },
+            windowsVisited: [seat.window],
+            windowTimeline: [{ window: seat.window, timeIst: detectedTime, spotPrice: entrySpot }],
+            totalMinutes: 0,
+            active: true,
+            entryPrice: entrySpot,
+            bestPrice: peakSpot,
+            worstPrice: worstSpot,
+            dayLow: round2(optStats?.daySpotLow ?? r.dayLow),
+            dayHigh: round2(optStats?.daySpotHigh ?? r.dayHigh),
+            atmStrike: entryAtmStrike,
+            bestMovePct: peakMovePct,
+            optBottomTimeIst: bottomTimeIst,
+            peakPriceTimeIst: peakTimeIst,
+            estLotPnlRs: peakLotPnl,
+            bestEstLotPnlRs: peakLotPnl,
+            peakOptionPnlPct: peakOptPct,
+            atmOptionEntryEst: optEntry,
+            atmOptionCurrentEst: optPeak,
+            atmOptionBestEst: optPeak,
+            source: 'FALLBACK',
+          };
+        } else if (!existing.windowEntryTimes[seat.window]) {
+          // Stock is now seated in a new window — attach its exact immutable detection time if earlier, else current window time
+          const winTime = existing.firstEntryIst || existing.currentWindowSinceIst || clock.timeIst;
+          existing.windowEntryTimes[seat.window] = winTime;
+          existing.windowLatestEntryTimes[seat.window] = winTime;
+        }
+      }
+    }
+
     return {
       date: this.activeDateIso,
+      sessionDate: targetDate,
+      isLatestSessionFallback,
       istTime: clock.timeIst,
       bySymbolSide,
     };

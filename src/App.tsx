@@ -1,7 +1,8 @@
-import { BellRing, Volume2, VolumeX, X } from 'lucide-react';
+import { BellOff, BellRing, Crown, Volume2, VolumeX, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AddStockModal } from './components/AddStockModal.js';
 import { AngelOneOrderProvider } from './components/AngelOneOrderContext.js';
+import { BreakoutDaysWorkspaceView } from './components/BreakoutDaysWorkspaceView.js';
 import {
   CandlesMomentumView,
   type CandleAlertEvent,
@@ -11,6 +12,7 @@ import { DataStatusBar } from './components/DataStatusBar.js';
 import { GapBoardView } from './components/GapBoardView.js';
 import { GoogleDriveView, type WatchlistBackupPayload } from './components/GoogleDriveView.js';
 import { ImpPositionalView } from './components/ImpPositionalView.js';
+import { LiveConfluenceTickerBar } from './components/LiveConfluenceTickerBar.js';
 import {
   createDefaultMonthlyRsiFilter,
   matchesMonthlyRsiFilter,
@@ -26,6 +28,8 @@ import { Sidebar } from './components/Sidebar.js';
 import { StockDetailDrawer } from './components/StockDetailDrawer.js';
 import { StockHoverProvider } from './components/StockHoverChart.js';
 import { SuggestionsView } from './components/SuggestionsView.js';
+import { SwingCoilWatchlistView } from './components/SwingCoilWatchlistView.js';
+import { ThreeVolView } from './components/ThreeVolView.js';
 import { TopBar, type WorkspaceTab } from './components/TopBar.js';
 import { UniverseTableView } from './components/UniverseTableView.js';
 import {
@@ -36,6 +40,7 @@ import {
 } from './components/ViewSkeletonLoaders.js';
 import { VolatilityWorkbenchView } from './components/VolatilityWorkbenchView.js';
 import { W1W4DailyRecordView } from './components/W1W4DailyRecordView.js';
+import { WeeklyArchivePanel } from './components/WeeklyArchivePanel.js';
 import type {
   BreakoutAlert,
   MarketSnapshotResponse,
@@ -49,22 +54,18 @@ import type {
 } from './types/market.js';
 import { exportAlertsCsv, exportGapboardCsv } from './utils/exportCsv.js';
 import {
-  describeStrictAlertWindow,
-  formatWindowNameForSpeech,
   getClearEnglishVoices,
   getSelectedVoiceName,
   getSpeechRate,
   setSelectedVoiceName,
   setSpeechRate,
   setVoiceErrorListener,
-  speakAlertCallout,
   speakCandleStreakAlert,
   speakPositionalPriorityAlert,
   speakRawMessage,
   stopVoiceAlerts,
   subscribeVoicesChanged,
   unlockVoiceEngine,
-  type VoiceAlertScope,
 } from './utils/sound.js';
 
 const WATCHLIST_STORAGE_KEY = 'fno_breakout_watchlist_v1';
@@ -119,12 +120,12 @@ const DEFAULT_RSI_MA_CONFIG: RsiMaFilterConfig = {
 };
 
 const DEFAULT_CE_POSITIONAL_CONFIG: PositionalFilterConfig = {
-  minRvol: 1.2,
+  minRvol: 1.5,
   minWeeklyRvol: 0,
   minWeeklyRturnover: 0,
   minWeek1Rvol: 0,
   minWeek1Rturnover: 0,
-  minCashShares: 50000,
+  minCashShares: 100000,
   side: 'CE',
   rsiComparator: 'GT',
   minRsiCandlesGt70: 0,
@@ -140,16 +141,16 @@ const DEFAULT_CE_POSITIONAL_CONFIG: PositionalFilterConfig = {
   onlyRisingRvol: false,
   minDeliveryPct: 0,
   minOiChangePct: -100,
-  sortBy: 'WEEKLY_RVOL',
+  sortBy: 'RVOL_SURGE',
 };
 
 const DEFAULT_PE_POSITIONAL_CONFIG: PositionalFilterConfig = {
-  minRvol: 1.2,
+  minRvol: 1.5,
   minWeeklyRvol: 0,
   minWeeklyRturnover: 0,
   minWeek1Rvol: 0,
   minWeek1Rturnover: 0,
-  minCashShares: 50000,
+  minCashShares: 100000,
   side: 'PE',
   rsiComparator: 'LT',
   minRsiCandlesGt70: 0,
@@ -165,7 +166,7 @@ const DEFAULT_PE_POSITIONAL_CONFIG: PositionalFilterConfig = {
   onlyRisingRvol: false,
   minDeliveryPct: 0,
   minOiChangePct: -100,
-  sortBy: 'WEEKLY_RVOL',
+  sortBy: 'RVOL_SURGE',
 };
 
 export default function App() {
@@ -211,20 +212,28 @@ export default function App() {
       return false;
     }
   });
-  const [voiceScope, setVoiceScope] = useState<VoiceAlertScope>(() => {
-    try {
-      const saved = localStorage.getItem('fno_voice_scope_v1');
-      return saved === 'STRICT_ONLY' ? 'STRICT_ONLY' : 'ALL';
-    } catch {
-      return 'ALL';
-    }
-  });
   const [lastSpokenText, setLastSpokenText] = useState<string | null>(null);
   const [isSyncingNse, setIsSyncingNse] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
-  const [liveAutoAlert, setLiveAutoAlert] = useState<
-    (BreakoutAlert & { windowTag?: string }) | null
-  >(null);
+  const [liveImpPositionalAlert, setLiveImpPositionalAlert] = useState<{
+    id: string;
+    symbol: string;
+    side: Side;
+    score: number;
+    tierLabel: string;
+    rank: number;
+    timeIst: string;
+    optionSymbol: string;
+    optionLtp: number;
+    conditionsMet: number;
+  } | null>(null);
+  const [candleAlertsEnabled, setCandleAlertsEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('fno_candle_alerts_enabled_v2') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [candleNotifyMin, setCandleNotifyMin] = useState<CandleNotifyMin>(() => {
     try {
       const saved = Number(localStorage.getItem('fno_candle_notify_min_v1'));
@@ -241,10 +250,7 @@ export default function App() {
   const [voiceName, setVoiceName] = useState<string>(() => getSelectedVoiceName());
   const [voiceRate, setVoiceRate] = useState<number>(() => getSpeechRate());
 
-  const prevAlertTopIdRef = useRef<string | null>(null);
-  const prevWallWindowsRef = useRef<Map<string, W1W4WindowId> | null>(null);
   const soundEnabledRef = useRef(soundEnabled);
-  const voiceScopeRef = useRef(voiceScope);
 
   useEffect(() => {
     soundEnabledRef.current = soundEnabled;
@@ -277,13 +283,15 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    voiceScopeRef.current = voiceScope;
     try {
-      localStorage.setItem('fno_voice_scope_v1', voiceScope);
+      localStorage.setItem('fno_candle_alerts_enabled_v2', candleAlertsEnabled ? '1' : '0');
     } catch {
       // Ignore storage errors
     }
-  }, [voiceScope]);
+    if (!candleAlertsEnabled) {
+      setLiveCandleAlert(null);
+    }
+  }, [candleAlertsEnabled]);
 
   useEffect(() => {
     try {
@@ -330,66 +338,15 @@ export default function App() {
     return () => setVoiceErrorListener(null);
   }, [showToast]);
 
-  // Exact same W1-W4 allocation as w1w4Recorder so spoken window callouts match W1-W4 tabs 100%
-  const computeLiveW1W4Map = useCallback((stocks: StockAnalyticsRow[]) => {
-    const hasReal = stocks.some((s) => s.isLiveSynced);
-    const pool = hasReal ? stocks.filter((s) => s.isLiveSynced) : stocks;
-    const isPos = (s: StockAnalyticsRow) =>
-      s.side === 'CE' ? s.ltp > s.openPrice : s.ltp < s.openPrice;
-
-    const map = new Map<string, { window: W1W4WindowId; row: StockAnalyticsRow }>();
-    const coreCandidates = pool
-      .filter((s) => (s.priority === 'CORE' || s.priority === 'RESERVE') && isPos(s))
-      .sort((a, b) => {
-        const pa = a.priority === 'CORE' ? 0 : 1;
-        const pb = b.priority === 'CORE' ? 0 : 1;
-        if (pa !== pb) return pa - pb;
-        return b.activityScore - a.activityScore;
-      });
-
-    coreCandidates.slice(0, 12).forEach((row, idx) => {
-      const win: W1W4WindowId = idx < 4 ? 'W1' : idx < 8 ? 'W2' : 'W3';
-      map.set(row.symbol, { window: win, row });
-    });
-
-    const w4 = pool
-      .filter(
-        (s) =>
-          !map.has(s.symbol) &&
-          (s.priority === 'CORE' || s.priority === 'RESERVE') &&
-          isPos(s) &&
-          s.roomStatus === 'ROOM_AVAILABLE' &&
-          (s.liveRoomPoints ?? 0) > 0
-      )
-      .sort((a, b) => {
-        const pa = a.priority === 'CORE' ? 0 : 1;
-        const pb = b.priority === 'CORE' ? 0 : 1;
-        if (pa !== pb) return pa - pb;
-        return (b.liveRoomPct ?? 0) - (a.liveRoomPct ?? 0);
-      })
-      .slice(0, 8);
-
-    for (const row of w4) {
-      map.set(row.symbol, { window: 'W4', row });
-    }
-    return map;
-  }, []);
-
   useEffect(() => {
     let es: EventSource | null = null;
     let active = true;
-    const windowRank: Record<W1W4WindowId, number> = { W1: 1, W2: 2, W3: 3, W4: 4 };
 
     fetch('/api/market/snapshot')
       .then((r) => r.json())
       .then((data: MarketSnapshotResponse) => {
         if (active) {
           setSnapshot(data);
-          prevAlertTopIdRef.current = data.alerts[0]?.id ?? null;
-          const initMap = computeLiveW1W4Map(data.stocks);
-          const initWin = new Map<string, W1W4WindowId>();
-          initMap.forEach((v, k) => initWin.set(k, v.window));
-          prevWallWindowsRef.current = initWin;
         }
       })
       .catch(() => {
@@ -402,75 +359,6 @@ export default function App() {
       try {
         const next: MarketSnapshotResponse = JSON.parse(ev.data);
         setSnapshot(next);
-
-        const wallMap = computeLiveW1W4Map(next.stocks);
-        const currWinMap = new Map<string, W1W4WindowId>();
-        wallMap.forEach((v, k) => currWinMap.set(k, v.window));
-
-        // 1. Check for new Strict 5m/1m Confluence alert
-        const hasReal = (next.realPriceCount ?? 0) > 0;
-        const eligibleAlerts = hasReal
-          ? next.alerts.filter((a) => a.isRealStock !== false)
-          : next.alerts;
-        const topAlert = eligibleAlerts[0];
-        if (
-          topAlert &&
-          topAlert.category === 'STRICT_CONFLUENCE' &&
-          prevAlertTopIdRef.current &&
-          topAlert.id !== prevAlertTopIdRef.current &&
-          !topAlert.read
-        ) {
-          const w1w4Win = currWinMap.get(topAlert.symbol) ?? null;
-          const spokenWindow = describeStrictAlertWindow(topAlert.headline, w1w4Win);
-          setLiveAutoAlert({ ...topAlert, windowTag: w1w4Win ?? 'POS' });
-          if (soundEnabledRef.current) {
-            const spoken = speakAlertCallout({
-              windowLabel: spokenWindow,
-              symbol: topAlert.symbol,
-              side: topAlert.side,
-              timeIst: topAlert.timestampIst,
-              priority: true,
-              dedupeKey: `STRICT:${topAlert.id}`,
-            });
-            if (spoken) setLastSpokenText(spoken);
-          }
-        }
-        if (topAlert) prevAlertTopIdRef.current = topAlert.id;
-
-        // 2. Detect newly entered or promoted W1-W4 window stocks and speak Window + Stock + Time
-        if (prevWallWindowsRef.current === null) {
-          prevWallWindowsRef.current = currWinMap;
-        } else {
-          if (soundEnabledRef.current && voiceScopeRef.current === 'ALL') {
-            const prevMap = prevWallWindowsRef.current;
-            const entriesToAnnounce: Array<{
-              win: W1W4WindowId;
-              row: StockAnalyticsRow;
-            }> = [];
-            wallMap.forEach(({ window: win, row }, sym) => {
-              const prevWin = prevMap.get(sym);
-              // Speak if newly entered W1-W4 OR promoted to a stronger window (e.g. W3 -> W1)
-              if (!prevWin || windowRank[win] < windowRank[prevWin]) {
-                entriesToAnnounce.push({ win, row });
-              }
-            });
-            // Cap burst to top 2 highest-priority windows per tick so voice stays crisp
-            entriesToAnnounce
-              .sort((a, b) => windowRank[a.win] - windowRank[b.win])
-              .slice(0, 2)
-              .forEach(({ win, row }) => {
-                const spoken = speakAlertCallout({
-                  windowLabel: formatWindowNameForSpeech(win),
-                  symbol: row.symbol,
-                  side: row.side,
-                  timeIst: next.timestampIst,
-                  dedupeKey: `WALL:${win}:${row.symbol}:${row.side}`,
-                });
-                if (spoken) setLastSpokenText(spoken);
-              });
-          }
-          prevWallWindowsRef.current = currWinMap;
-        }
       } catch {
         // Ignore parse error on malformed packet
       }
@@ -480,7 +368,20 @@ export default function App() {
       active = false;
       es?.close();
     };
-  }, [computeLiveW1W4Map]);
+  }, []);
+
+  const pickTopImpPositionalStock = useCallback((stocks: StockAnalyticsRow[]) => {
+    const hasReal = stocks.some((s) => s.isLiveSynced);
+    const pool = hasReal ? stocks.filter((s) => s.isLiveSynced) : stocks;
+    return (
+      pool
+        .filter((s) => s.positionalPriority?.tier === 'HIGH_PRIORITY')
+        .sort(
+          (a, b) =>
+            (a.positionalPriority?.rank ?? 999) - (b.positionalPriority?.rank ?? 999)
+        )[0] ?? null
+    );
+  }, []);
 
   const handleToggleVoice = useCallback(() => {
     const next = !soundEnabledRef.current;
@@ -488,73 +389,49 @@ export default function App() {
     if (next) {
       // Run synchronously inside the user click handler (never inside a React setState updater!)
       unlockVoiceEngine();
-      const stocks = snapshot?.stocks ?? [];
-      const wallMap = computeLiveW1W4Map(stocks);
-      const firstW1 =
-        Array.from(wallMap.values()).find((v) => v.window === 'W1') ??
-        Array.from(wallMap.values())[0];
-      if (firstW1) {
-        const spoken = speakAlertCallout({
-          windowLabel: formatWindowNameForSpeech(firstW1.window),
-          symbol: firstW1.row.symbol,
-          side: firstW1.row.side,
-          timeIst: snapshot?.timestampIst,
+      const topImp = pickTopImpPositionalStock(snapshot?.stocks ?? []);
+      if (topImp?.positionalPriority) {
+        const pp = topImp.positionalPriority;
+        const spoken = speakPositionalPriorityAlert({
+          symbol: topImp.symbol,
+          side: topImp.side,
+          score: pp.totalScore,
+          tierLabel: pp.tierLabel,
+          rank: pp.rank,
+          timeIst: pp.highPriorityAtIst ?? pp.detectedAtIst ?? snapshot?.timestampIst,
           force: true,
         });
         if (spoken) setLastSpokenText(spoken);
       } else {
-        const msg = 'Voice alerts on. Speaking window, stock, and time.';
+        const msg = 'Voice alerts on. IMP Positional stocks only.';
         speakRawMessage(msg);
         setLastSpokenText(msg);
       }
     } else {
       stopVoiceAlerts();
     }
-  }, [snapshot, computeLiveW1W4Map]);
+  }, [snapshot, pickTopImpPositionalStock]);
 
   const handleTestVoice = useCallback(() => {
-    const stocks = snapshot?.stocks ?? [];
-    const wallMap = computeLiveW1W4Map(stocks);
-    const strictTop = snapshot?.alerts.find((a) => a.category === 'STRICT_CONFLUENCE');
-    if (strictTop && voiceScope === 'STRICT_ONLY') {
-      const win = wallMap.get(strictTop.symbol)?.window ?? null;
-      const spoken = speakAlertCallout({
-        windowLabel: describeStrictAlertWindow(strictTop.headline, win),
-        symbol: strictTop.symbol,
-        side: strictTop.side,
-        timeIst: strictTop.timestampIst,
-        force: true,
-      });
-      if (spoken) setLastSpokenText(spoken);
-      return;
-    }
-    const sample =
-      Array.from(wallMap.values()).find((v) => v.window === 'W1') ??
-      Array.from(wallMap.values())[0];
-    if (sample) {
-      const spoken = speakAlertCallout({
-        windowLabel: formatWindowNameForSpeech(sample.window),
-        symbol: sample.row.symbol,
-        side: sample.row.side,
-        timeIst: snapshot?.timestampIst,
-        force: true,
-      });
-      if (spoken) setLastSpokenText(spoken);
-    } else if (strictTop) {
-      const spoken = speakAlertCallout({
-        windowLabel: describeStrictAlertWindow(strictTop.headline, null),
-        symbol: strictTop.symbol,
-        side: strictTop.side,
-        timeIst: strictTop.timestampIst,
+    const topImp = pickTopImpPositionalStock(snapshot?.stocks ?? []);
+    if (topImp?.positionalPriority) {
+      const pp = topImp.positionalPriority;
+      const spoken = speakPositionalPriorityAlert({
+        symbol: topImp.symbol,
+        side: topImp.side,
+        score: pp.totalScore,
+        tierLabel: pp.tierLabel,
+        rank: pp.rank,
+        timeIst: pp.highPriorityAtIst ?? pp.detectedAtIst ?? snapshot?.timestampIst,
         force: true,
       });
       if (spoken) setLastSpokenText(spoken);
     } else {
-      const msg = 'Window 1. Reliance, Call. Time 9 30 AM.';
+      const msg = 'Positional Gold. Rank 1. Reliance, Call. Score 82. Time, 9 15 AM.';
       speakRawMessage(msg);
       setLastSpokenText(msg);
     }
-  }, [snapshot, computeLiveW1W4Map, voiceScope]);
+  }, [snapshot, pickTopImpPositionalStock]);
 
   // Hide simulated stocks from every table whenever real live quotes are loaded
   const realFilteredStocks = useMemo(() => {
@@ -721,15 +598,18 @@ export default function App() {
       impPositionalCount: all.filter(
         (s) => s.positionalPriority?.tier === 'HIGH_PRIORITY'
       ).length,
+      breakoutDaysCount: all.filter(
+        (s) =>
+          (s.breakoutHorizon?.breakoutDays ?? 0) >= 20 ||
+          Boolean(s.breakoutHorizon?.isNew52wHigh || s.breakoutHorizon?.isNew52wLow)
+      ).length,
+      swingCoilCount: all.filter((s) => Boolean(s.swingCoil)).length,
       candles678Count: all.filter((s) => {
         const sc = s.strictConfluence;
         if (!sc) return false;
         return Math.max(sc.m5CandlesGt70Of8, sc.m5CandlesLt30Of8) >= 6;
       }).length,
       positionalCount: cePosMatches + pePosMatches,
-      roomValidCount: all.filter(
-        (s) => s.roomStatus === 'ROOM_AVAILABLE' && (s.liveRoomPoints ?? 0) >= s.minRoomRequired
-      ).length,
       unreadAlerts: realFilteredAlerts.filter((a) => !a.read).length,
       breakoutGrade: all.filter((s) => s.breakoutScore >= 72).length,
     };
@@ -742,14 +622,16 @@ export default function App() {
     confirmedPositionalSymbols,
   ]);
 
-  // Spoken Positional Priority Voice Alerts when a stock freshly reaches HIGH PRIORITY (> 69 / >= 70)
+  // IMP Positional GOLD Alert + Voice Watcher (the ONLY automatic voice alert in the app)
   const seenHighPositionalRef = useRef<Set<string>>(new Set());
   const seededHighPositionalRef = useRef<boolean>(false);
   useEffect(() => {
     if (!snapshot) return;
-    const highList = realFilteredStocks.filter(
-      (s) => s.positionalPriority?.tier === 'HIGH_PRIORITY'
-    );
+    const highList = realFilteredStocks
+      .filter((s) => s.positionalPriority?.tier === 'HIGH_PRIORITY')
+      .sort(
+        (a, b) => (a.positionalPriority?.rank ?? 999) - (b.positionalPriority?.rank ?? 999)
+      );
     const currentKeys = new Set(highList.map((s) => `${s.symbol}:${s.side}`));
 
     if (!seededHighPositionalRef.current) {
@@ -759,20 +641,36 @@ export default function App() {
       return;
     }
 
-    if (soundEnabled) {
-      for (const s of highList) {
-        const key = `${s.symbol}:${s.side}`;
-        if (!seenHighPositionalRef.current.has(key) && s.positionalPriority) {
+    const newlyQualified = highList.filter(
+      (s) => !seenHighPositionalRef.current.has(`${s.symbol}:${s.side}`) && Boolean(s.positionalPriority)
+    );
+
+    if (newlyQualified.length > 0) {
+      const lead = newlyQualified[0];
+      const leadPp = lead.positionalPriority!;
+      setLiveImpPositionalAlert({
+        id: `IMP-${lead.symbol}-${lead.side}-${Date.now()}`,
+        symbol: lead.symbol,
+        side: lead.side,
+        score: leadPp.totalScore,
+        tierLabel: leadPp.tierLabel,
+        rank: leadPp.rank,
+        timeIst: leadPp.highPriorityAtIst ?? leadPp.detectedAtIst ?? snapshot.timestampIst,
+        optionSymbol: lead.option.optionSymbol,
+        optionLtp: lead.option.ltp,
+        conditionsMet: leadPp.sevenConditionScore ?? 0,
+      });
+
+      if (soundEnabled) {
+        for (const s of newlyQualified.slice(0, 3)) {
+          const pp = s.positionalPriority!;
           const spoken = speakPositionalPriorityAlert({
             symbol: s.symbol,
             side: s.side,
-            score: s.positionalPriority.totalScore,
-            tierLabel: s.positionalPriority.tierLabel,
-            rank: s.positionalPriority.rank,
-            timeIst:
-              s.positionalPriority.highPriorityAtIst ??
-              s.positionalPriority.detectedAtIst ??
-              snapshot.timestampIst,
+            score: pp.totalScore,
+            tierLabel: pp.tierLabel,
+            rank: pp.rank,
+            timeIst: pp.highPriorityAtIst ?? pp.detectedAtIst ?? snapshot.timestampIst,
           });
           if (spoken) setLastSpokenText(spoken);
         }
@@ -841,7 +739,7 @@ export default function App() {
       }
     }
 
-    if (newlyTriggered.length > 0) {
+    if (candleAlertsEnabled && newlyTriggered.length > 0) {
       newlyTriggered.sort((a, b) => {
         if (b.countOf8 !== a.countOf8) return b.countOf8 - a.countOf8;
         return (
@@ -885,32 +783,23 @@ export default function App() {
         }
       );
 
+      // Visual popup only when user manually turned Candle Alerts ON (voice stays strictly IMP Positional ONLY)
       setLiveCandleAlert(newEvents[0]);
       setRecentCandleAlerts((prev) => {
         const existingKeys = new Set(newEvents.map((e) => `${e.symbol}:${e.side}:${e.countOf8}`));
         const kept = prev.filter((e) => !existingKeys.has(`${e.symbol}:${e.side}:${e.countOf8}`));
         return [...newEvents, ...kept].slice(0, 12);
       });
-
-      if (soundEnabled) {
-        // Speak top 2 highest-priority new alignments so rapid bursts stay clear
-        newEvents.slice(0, 2).forEach((ev) => {
-          const spoken = speakCandleStreakAlert({
-            symbol: ev.symbol,
-            side: ev.side,
-            countOf8: ev.countOf8,
-            timeIst: ev.timeIst,
-            optionLtp: ev.optionLtp,
-          });
-          if (spoken) setLastSpokenText(spoken);
-        });
-      }
     }
 
     seenCandleStreakMapRef.current = currentMap;
-  }, [snapshot, realFilteredStocks, soundEnabled, candleNotifyMin]);
+  }, [snapshot, realFilteredStocks, candleAlertsEnabled, candleNotifyMin]);
 
   const handleTestCandleAlert = useCallback(() => {
+    if (!candleAlertsEnabled) {
+      showToast('Candle alerts are turned OFF. Enable Candle Alerts first to test.');
+      return;
+    }
     const candidates = realFilteredStocks
       .map((s) => {
         const sc = s.strictConfluence;
@@ -958,16 +847,7 @@ export default function App() {
       isUpgrade: false,
     };
     setLiveCandleAlert(ev);
-    const spoken = speakCandleStreakAlert({
-      symbol: ev.symbol,
-      side: ev.side,
-      countOf8: ev.countOf8,
-      timeIst: ev.timeIst,
-      optionLtp: ev.optionLtp,
-      force: true,
-    });
-    if (spoken) setLastSpokenText(spoken);
-  }, [realFilteredStocks, snapshot]);
+  }, [candleAlertsEnabled, realFilteredStocks, snapshot, showToast]);
 
   const sendControl = async (body: Record<string, unknown>) => {
     const resp = await fetch('/api/market/control', {
@@ -1057,30 +937,12 @@ export default function App() {
     setActivePreset(presetId);
     if (presetId === 'core_top20') {
       setActiveTab('gapboard');
-      setVolFilters(DEFAULT_VOL_FILTERS);
-    } else if (presetId === 'late_rvol_surge') {
-      setActiveTab('volatility');
-      setVolFilters({
-        ...DEFAULT_VOL_FILTERS,
-        onlyRisingRvol: true,
-        minRvolAccel: 1.8,
-        minGapPct: 0.4,
-        minCashShares: 40000,
-      });
-    } else if (presetId === 'high_shares_100k') {
-      setActiveTab('volatility');
-      setVolFilters({
-        ...DEFAULT_VOL_FILTERS,
-        minCashShares: 100000,
-        minGapPct: 0.5,
-      });
-    } else if (presetId === 'level_guy_room') {
-      setActiveTab('volatility');
-      setVolFilters({
-        ...DEFAULT_VOL_FILTERS,
-        onlyRoomAvailable: true,
-        minGapPct: 0.5,
-      });
+    } else if (presetId === 'imp_gold_top') {
+      setActiveTab('imp_positional');
+    } else if (presetId === 'breakout_days_52w') {
+      setActiveTab('breakout_days');
+    } else if (presetId === 'candles_78_streak') {
+      setActiveTab('candles_678');
     } else if (presetId === 'mtf_ma_breakout') {
       setActiveTab('mtf_alerts');
       setRsiMaConfig({
@@ -1088,13 +950,6 @@ export default function App() {
         minMtfAlignedCount: 4,
         minBreakoutScore: 70,
         onlyFreshCrossovers: false,
-      });
-    } else if (presetId === 'pinch_momentum') {
-      setActiveTab('volatility');
-      setVolFilters({
-        ...DEFAULT_VOL_FILTERS,
-        pinchHold: 'PINCH',
-        minGapPct: 0.8,
       });
     }
   };
@@ -1131,8 +986,41 @@ export default function App() {
         onSyncLiveNse={() => void handleSyncNse()}
         isSyncingNse={isSyncingNse}
         onOpenAddModal={() => setAddModalOpen(true)}
+        onDownloadArchiveCsv={() => {
+          const a = document.createElement('a');
+          a.href = '/api/archives/download-csv?mode=last5';
+          a.download = '';
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          showToast('Downloading Last 5 Sessions complete CSV (all recorded signals & exact IST times)');
+        }}
         onExportCsv={() => {
-          if (activeTab === 'mtf_alerts') {
+          if (activeTab === 'breakout_days') {
+            const a = document.createElement('a');
+            a.href = '/api/market/breakout-horizons/csv';
+            a.download = '';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            showToast('Exporting Breakout Days & 52W High/Low CSV');
+          } else if (activeTab === 'swing_coil') {
+            const a = document.createElement('a');
+            a.href = '/api/market/swing-coil/export?scope=today';
+            a.download = '';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            showToast('Exporting Today Pre-Breakout Swing Coils CSV');
+          } else if (activeTab === 'three_vol') {
+            const a = document.createElement('a');
+            a.href = '/api/market/three-vol/export?tf=15m&timeMode=Cumulative';
+            a.download = '';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            showToast('Exporting 3VOL Three Volume Indicators CSV');
+          } else if (activeTab === 'mtf_alerts') {
             exportAlertsCsv(realFilteredAlerts);
             showToast('Exported Breakout Alerts CSV');
           } else {
@@ -1155,12 +1043,15 @@ export default function App() {
           [
             ['gapboard', 'Gap Board'],
             ['imp_positional', 'IMP Positional'],
+            ['breakout_days', 'Breakout Days & 52W'],
+            ['swing_coil', 'Swing Coils'],
+            ['three_vol', '3VOL Clean'],
             ['candles_678', 'Candles 6/8·7/8·8/8'],
             ['w1w4_record', 'W1–W4 Record'],
+            ['sessions_5d', '5-Day Sessions'],
             ['positional', 'Positional'],
             ['suggestions', 'Best Results'],
             ['universe', '210+ Universe'],
-            ['volatility', 'Volatility'],
             ['mtf_alerts', 'MTF & Alerts'],
             ['drive', 'Google Drive'],
           ] as const
@@ -1190,9 +1081,10 @@ export default function App() {
           universeCount={realFilteredStocks.length}
           coreCount={counts.coreCount}
           impPositionalCount={counts.impPositionalCount}
+          breakoutDaysCount={counts.breakoutDaysCount}
+          swingCoilCount={counts.swingCoilCount}
           candles678Count={counts.candles678Count}
           positionalCount={counts.positionalCount}
-          roomValidCount={counts.roomValidCount}
           unreadAlertCount={counts.unreadAlerts}
           breakoutGradeCount={counts.breakoutGrade}
           activePreset={activePreset}
@@ -1207,13 +1099,25 @@ export default function App() {
           {!snapshot ? (
             <TopChromeSkeleton />
           ) : (
-            <SectorHeatmapBar
-              sectors={snapshot.sectorIndices}
-              selectedSector={selectedSector}
-              selectedSectorStocks={selectedSectorStocks}
-              onSelectSector={setSelectedSector}
-              onSelectStock={setSelectedSymbol}
-            />
+            <>
+              <SectorHeatmapBar
+                sectors={snapshot.sectorIndices}
+                sectorRotationLog={snapshot.sectorRotationLog ?? []}
+                allStocks={realFilteredStocks}
+                selectedSector={selectedSector}
+                selectedSectorStocks={selectedSectorStocks}
+                onSelectSector={setSelectedSector}
+                onSelectStock={setSelectedSymbol}
+              />
+              <LiveConfluenceTickerBar
+                stocks={realFilteredStocks}
+                onSelectStock={setSelectedSymbol}
+                onSelectTab={(t) => {
+                  setActiveTab(t);
+                  setActivePreset(null);
+                }}
+              />
+            </>
           )}
 
           {/* Background Positional Holding & 5m(8c)/1m(10c) Alert Strip */}
@@ -1280,22 +1184,34 @@ export default function App() {
                   )}
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
-                  {soundEnabled && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setVoiceScope((s) => (s === 'ALL' ? 'STRICT_ONLY' : 'ALL'))
-                      }
-                      title={
-                        voiceScope === 'ALL'
-                          ? 'Speaking W1–W4 window entries AND 5m/1m alerts. Click for 5m/1m alerts only.'
-                          : 'Speaking 5m/1m positional alerts only. Click to also speak W1–W4 entries.'
-                      }
-                      className="px-2 py-0.5 rounded border border-slate-700 bg-[#0B1120] text-[10px] font-mono-num text-cyan-300 hover:border-cyan-500/60 whitespace-nowrap cursor-pointer"
-                    >
-                      {voiceScope === 'ALL' ? 'W1–W4 + 5m/1m' : '5m/1m Only'}
-                    </button>
-                  )}
+                  <span
+                    title="Voice alerts only speak when a stock qualifies in IMP Positional GOLD (never for W1–W4, Candles, or other tabs)"
+                    className="px-2 py-0.5 rounded border border-amber-500/45 bg-amber-950/35 text-[10px] font-mono-num text-amber-200 whitespace-nowrap inline-flex items-center gap-1"
+                  >
+                    <Crown className="w-2.5 h-2.5 text-amber-400" />
+                    <span>IMP Pos. Only</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCandleAlertsEnabled((v) => !v)}
+                    title={
+                      candleAlertsEnabled
+                        ? 'Candle popup alerts are ON (visual only, no voice). Click to turn OFF.'
+                        : 'Candle alerts are OFF (only IMP Positional alerts active). Click to turn ON candle popups.'
+                    }
+                    className={`px-2 py-0.5 rounded border text-[10px] font-mono-num inline-flex items-center gap-1 whitespace-nowrap cursor-pointer ${
+                      candleAlertsEnabled
+                        ? 'border-sky-500/70 bg-sky-950/50 text-sky-200'
+                        : 'border-slate-800 bg-[#0B1120] text-slate-500 hover:text-slate-300'
+                    }`}
+                  >
+                    {candleAlertsEnabled ? (
+                      <BellRing className="w-2.5 h-2.5 text-sky-400" />
+                    ) : (
+                      <BellOff className="w-2.5 h-2.5 text-slate-500" />
+                    )}
+                    <span>Candles: {candleAlertsEnabled ? 'ON' : 'OFF'}</span>
+                  </button>
                   {availableVoices.length > 0 && (
                     <select
                       aria-label="Select alert voice"
@@ -1304,7 +1220,7 @@ export default function App() {
                         const nextName = e.target.value;
                         setVoiceName(nextName);
                         setSelectedVoiceName(nextName);
-                        speakRawMessage('Voice clear. 8 of 8 candles. Britannia, Put.');
+                        speakRawMessage('Voice clear. Positional Gold. Reliance, Call.');
                       }}
                       title="Pick the clearest voice on your device"
                       className="max-w-[135px] px-1.5 py-0.5 rounded border border-slate-800 bg-[#0B1120] text-[10px] text-slate-300 focus:outline-none focus:border-cyan-500/60 cursor-pointer"
@@ -1323,7 +1239,7 @@ export default function App() {
                       const nextRate = voiceRate <= 0.82 ? 0.88 : voiceRate <= 0.92 ? 0.98 : 0.8;
                       setVoiceRate(nextRate);
                       setSpeechRate(nextRate);
-                      speakRawMessage('Speed updated. 8 of 8 candles. Britannia, Put.');
+                      speakRawMessage('Speed updated. Positional Gold. Reliance, Call.');
                     }}
                     title="Cycle voice clarity speed (0.80x Slow & Clear · 0.88x Crisp · 0.98x Normal)"
                     className="px-1.5 py-0.5 rounded border border-slate-800 bg-[#0B1120] text-[10px] font-mono-num text-slate-300 hover:border-slate-600 hover:text-white whitespace-nowrap cursor-pointer"
@@ -1335,8 +1251,8 @@ export default function App() {
                     onClick={handleTestVoice}
                     title={
                       lastSpokenText
-                        ? `Test voice callout (Last: "${lastSpokenText}")`
-                        : 'Test spoken voice callout (Window, Stock, Time)'
+                        ? `Test IMP Positional voice callout (Last: "${lastSpokenText}")`
+                        : 'Test IMP Positional spoken voice callout'
                     }
                     className="px-2 py-0.5 rounded border border-slate-800 bg-[#0B1120] text-[10px] font-mono-num text-slate-300 hover:border-slate-600 hover:text-white whitespace-nowrap cursor-pointer"
                   >
@@ -1347,8 +1263,8 @@ export default function App() {
                     onClick={handleToggleVoice}
                     title={
                       soundEnabled
-                        ? 'Mute spoken voice callouts (Window · Stock · Time)'
-                        : 'Enable spoken voice callouts (speaks Window, Stock, CE/PE & IST Time — no buzzer)'
+                        ? 'Mute IMP Positional spoken voice callouts'
+                        : 'Enable spoken voice callouts for IMP Positional GOLD stocks ONLY'
                     }
                     className={`px-2 py-0.5 rounded border text-[10.5px] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer ${
                       soundEnabled
@@ -1424,16 +1340,43 @@ export default function App() {
                   />
                 )}
 
+                {activeTab === 'breakout_days' && (
+                  <BreakoutDaysWorkspaceView
+                    globalSearch={searchQuery}
+                    selectedGlobalSector={selectedSector}
+                    pinnedSymbols={pinnedSymbolSet}
+                    onTogglePinSymbol={handleTogglePinSymbol}
+                    onSelectStock={setSelectedSymbol}
+                    onRefreshEverything={() => void handleSyncNse()}
+                  />
+                )}
+
+                {activeTab === 'swing_coil' && (
+                  <SwingCoilWatchlistView
+                    pinnedSymbols={pinnedSymbolSet}
+                    onTogglePinSymbol={handleTogglePinSymbol}
+                    onSelectStock={setSelectedSymbol}
+                  />
+                )}
+
+                {activeTab === 'three_vol' && (
+                  <ThreeVolView
+                    pinnedSymbols={pinnedSymbolSet}
+                    onTogglePinSymbol={handleTogglePinSymbol}
+                    onSelectStock={setSelectedSymbol}
+                  />
+                )}
+
                 {activeTab === 'candles_678' && (
                   <CandlesMomentumView
                     stocks={globalFilteredStocks}
                     timestampIst={snapshot.timestampIst}
                     isRefreshing={isSyncingNse}
-                    soundEnabled={soundEnabled}
+                    candleAlertsEnabled={candleAlertsEnabled}
                     candleNotifyMin={candleNotifyMin}
                     recentCandleAlerts={recentCandleAlerts}
                     pinnedSymbols={pinnedSymbolSet}
-                    onToggleSound={handleToggleVoice}
+                    onToggleCandleAlerts={() => setCandleAlertsEnabled((v) => !v)}
                     onChangeCandleNotifyMin={setCandleNotifyMin}
                     onTestCandleAlert={handleTestCandleAlert}
                     onTogglePinSymbol={handleTogglePinSymbol}
@@ -1444,6 +1387,10 @@ export default function App() {
 
                 {activeTab === 'w1w4_record' && (
                   <W1W4DailyRecordView onSelectStock={setSelectedSymbol} />
+                )}
+
+                {activeTab === 'sessions_5d' && (
+                  <WeeklyArchivePanel onSelectStock={setSelectedSymbol} standalone />
                 )}
 
                 {activeTab === 'positional' && (
@@ -1637,81 +1584,72 @@ export default function App() {
         onSubmit={handleAddStock}
       />
 
-      {/* Live Spoken Alert Popup (Window · Stock · Time) */}
-      {liveAutoAlert && (
+      {/* Live IMP Positional GOLD Alert Popup (ONLY automatic voice + alert target) */}
+      {liveImpPositionalAlert && (
         <div
           className={`fixed bottom-16 right-4 z-50 max-w-md bg-[#131C2E] border text-slate-100 text-xs p-3.5 rounded shadow-2xl space-y-1.5 ${
-            liveAutoAlert.side === 'CE'
-              ? 'border-emerald-500/80'
-              : 'border-rose-500/80'
+            liveImpPositionalAlert.side === 'CE'
+              ? 'border-amber-400/90'
+              : 'border-rose-400/90'
           }`}
         >
           <div className="flex items-center justify-between gap-2">
-            <div
-              className={`inline-flex items-center gap-1.5 font-semibold ${
-                liveAutoAlert.side === 'CE' ? 'text-emerald-300' : 'text-rose-300'
-              }`}
-            >
-              <BellRing
-                className={`w-3.5 h-3.5 ${
-                  liveAutoAlert.side === 'CE' ? 'text-emerald-400' : 'text-rose-400'
-                }`}
-              />
+            <div className="inline-flex items-center gap-1.5 font-semibold text-amber-300">
+              <Crown className="w-3.5 h-3.5 text-amber-400" />
               <span>
-                {liveAutoAlert.windowTag ? `${liveAutoAlert.windowTag} · ` : ''}
-                {liveAutoAlert.symbol} {liveAutoAlert.side} · {liveAutoAlert.timestampIst} IST
+                IMP POSITIONAL {liveImpPositionalAlert.tierLabel} · {liveImpPositionalAlert.symbol}{' '}
+                {liveImpPositionalAlert.side}
               </span>
             </div>
             <button
               type="button"
-              onClick={() => setLiveAutoAlert(null)}
+              onClick={() => setLiveImpPositionalAlert(null)}
               className="text-slate-400 hover:text-white cursor-pointer"
-              aria-label="Dismiss alert"
+              aria-label="Dismiss IMP Positional alert"
             >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
-          <div className="font-medium text-slate-100">{liveAutoAlert.headline}</div>
-          <div className="font-mono-num text-[11px] text-slate-300">
-            {liveAutoAlert.mtfRsiConfluence} · {liveAutoAlert.timestampIst} IST
+          <div className="font-mono-num text-[11px] text-slate-200">
+            Rank #{liveImpPositionalAlert.rank} · Score{' '}
+            <span className="text-amber-300 font-semibold">
+              {Math.round(liveImpPositionalAlert.score)}
+            </span>{' '}
+            · {liveImpPositionalAlert.conditionsMet}/7 Cond ·{' '}
+            <span className="text-sky-300">{liveImpPositionalAlert.timeIst} IST</span>
           </div>
           <div className="font-mono-num text-[10.5px] text-slate-400">
-            {liveAutoAlert.reasonSummary}
+            {liveImpPositionalAlert.optionSymbol} · ₹{liveImpPositionalAlert.optionLtp.toFixed(2)}
           </div>
           <div className="flex items-center gap-2 pt-1">
             <button
               type="button"
               onClick={() => {
-                setSelectedSymbol(liveAutoAlert.symbol);
-                setLiveAutoAlert(null);
+                setSelectedSymbol(liveImpPositionalAlert.symbol);
+                setLiveImpPositionalAlert(null);
               }}
               className={`px-2.5 py-1 rounded text-white font-semibold text-[11px] cursor-pointer ${
-                liveAutoAlert.side === 'CE'
+                liveImpPositionalAlert.side === 'CE'
                   ? 'bg-emerald-600 hover:bg-emerald-500'
                   : 'bg-rose-600 hover:bg-rose-500'
               }`}
             >
-              Open {liveAutoAlert.symbol} Option Chart
+              Open {liveImpPositionalAlert.symbol} Option Chart
             </button>
             <button
               type="button"
               onClick={() => {
-                const wTag =
-                  liveAutoAlert.windowTag === 'W1' ||
-                  liveAutoAlert.windowTag === 'W2' ||
-                  liveAutoAlert.windowTag === 'W3' ||
-                  liveAutoAlert.windowTag === 'W4'
-                    ? liveAutoAlert.windowTag
-                    : null;
-                speakAlertCallout({
-                  windowLabel: describeStrictAlertWindow(liveAutoAlert.headline, wTag),
-                  symbol: liveAutoAlert.symbol,
-                  side: liveAutoAlert.side,
-                  timeIst: liveAutoAlert.timestampIst,
+                speakPositionalPriorityAlert({
+                  symbol: liveImpPositionalAlert.symbol,
+                  side: liveImpPositionalAlert.side,
+                  score: liveImpPositionalAlert.score,
+                  tierLabel: liveImpPositionalAlert.tierLabel,
+                  rank: liveImpPositionalAlert.rank,
+                  timeIst: liveImpPositionalAlert.timeIst,
                   force: true,
                 });
               }}
-              title="Replay spoken callout"
+              title="Replay spoken IMP Positional callout"
               className="px-2 py-1 rounded border border-slate-700 bg-[#0B1120] text-cyan-300 hover:border-cyan-500/60 text-[11px] inline-flex items-center gap-1 cursor-pointer"
             >
               <Volume2 className="w-3 h-3" />
@@ -1720,22 +1658,22 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                setActiveTab('mtf_alerts');
-                setLiveAutoAlert(null);
+                setActiveTab('imp_positional');
+                setLiveImpPositionalAlert(null);
               }}
               className="px-2.5 py-1 rounded border border-slate-700 bg-[#0B1120] text-slate-200 hover:border-slate-500 text-[11px] cursor-pointer"
             >
-              Strict Panel
+              IMP Positional
             </button>
           </div>
         </div>
       )}
 
-      {/* Live 6/8 · 7/8 · 8/8 Candle Alignment Notification Popup */}
-      {liveCandleAlert && (
+      {/* Optional Candle Alignment Popup (OFF by default — only appears when user enables Candle Alerts) */}
+      {candleAlertsEnabled && liveCandleAlert && (
         <div
           className={`fixed ${
-            liveAutoAlert ? 'bottom-56' : 'bottom-16'
+            liveImpPositionalAlert ? 'bottom-56' : 'bottom-16'
           } right-4 z-50 max-w-md bg-[#131C2E] border text-slate-100 text-xs p-3.5 rounded shadow-2xl space-y-1.5 ${
             liveCandleAlert.countOf8 === 8
               ? 'border-amber-400/90'
@@ -1804,12 +1742,12 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                setActiveTab('candles_678');
+                setCandleAlertsEnabled(false);
                 setLiveCandleAlert(null);
               }}
-              className="px-2.5 py-1 rounded border border-slate-700 bg-[#0B1120] text-slate-200 hover:border-slate-500 text-[11px] cursor-pointer"
+              className="px-2.5 py-1 rounded border border-slate-700 bg-[#0B1120] text-slate-300 hover:border-rose-500/60 hover:text-rose-200 text-[11px] cursor-pointer"
             >
-              Candles 6/7/8
+              Turn Off Candle Alerts
             </button>
           </div>
         </div>

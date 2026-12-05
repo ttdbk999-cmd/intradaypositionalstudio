@@ -282,10 +282,27 @@ export interface StockAnalyticsRow {
   // Positional Priority — ZGL 100-Point Multi-Session Scoring (does not alter GAPBOARD ranking)
   positionalPriority?: PositionalPrioritySignal;
 
+  // Pre-Breakout Swing Coil (4/4 READY or 3/4 Pullback Coil from previous completed close + live trigger)
+  swingCoil?: SwingCoilSignal | null;
+
+  // Live Multi-Horizon Breakout Days & 52W Proximity Summary (computed from full 2Y daily bars)
+  breakoutHorizon?: {
+    side: Side;
+    breakoutDays: number;
+    spanLabel: string;
+    isNew52wHigh: boolean;
+    isNew52wLow: boolean;
+    isNear52wHigh: boolean;
+    isNear52wLow: boolean;
+    distTo52wHighPct: number;
+    distTo52wLowPct: number;
+  };
+
   // Composite Breakout Probability Score (0 - 100)
   breakoutScore: number;
   breakoutReasons: string[];
   lastTickIst: string;
+  firstDetectedAtIst?: string | null;
 }
 
 export type StrictTriggerMode = 'EITHER_OR_BOTH' | 'BOTH_ONLY' | 'M5_ONLY' | 'M1_ONLY';
@@ -474,6 +491,12 @@ export interface PositionalPrioritySignal {
   optionPivotR3: number;
   optionPivotZone: 'OPT_ABOVE_R3' | 'OPT_ABOVE_R2' | 'OPT_ABOVE_R1' | 'OPT_ABOVE_P' | 'OPT_BELOW_P';
   optionAbovePivotR1: boolean; // Strictly true only when live ATM Option LTP > Option Pivot R1 (R1/R2/R3)
+  // Cross-sectional universe percentiles & ₹10k–₹40k 1-lot institutional move capacity
+  rvolPercentile?: number; // 0..100 percentile rank of RVOL among all live F&O stocks
+  turnoverPercentile?: number; // 0..100 percentile rank of cash turnover among all live F&O stocks
+  projected1Lot3PctRs?: number; // Estimated 1-lot ATM option gain on a 3% directional spot move
+  institutionalGatePassed?: boolean; // Passed strict high-RVOL + high-Turnover + high-RSI + 1-lot capacity gate
+  gateSummary?: string; // Concise diagnostic (e.g. "ELITE: RVOL p98 · Turn p85 · 1L ₹16k" or why excluded)
 }
 
 export interface OptionMiniChartItem {
@@ -530,10 +553,40 @@ export interface SectorIndexSummary {
   volatilityRegime: SectorVolatilityRegime;
   risingRank: number;
   fallingRank: number;
+  momentumSide: Side; // Strict CE (bullish) or PE (bearish) side — never clubbed
+  ceRank: number | null; // 1, 2, 3, 4, 5... among CE sectors only
+  peRank: number | null; // 1, 2, 3, 4, 5... among PE sectors only
+  rankDelta: number; // +N = jumped N ranks in last ~15m (rotating in), -N = faded
+  ceMomentumScore: number;
+  peMomentumScore: number;
+  recentMove15mPct: number; // Live last-15m intraday avg % move for rotation tracking
+  recentMove30mPct: number; // Live last-30m intraday avg % move
+  ceStockCount: number;
+  peStockCount: number;
+  ceLeaderSymbols: string[];
+  peLeaderSymbols: string[];
+  updatedAtIst: string;
+  becameRank1AtIst: string | null; // Exact IST time this sector took over Sector #1
+  dethronedSector: string | null; // Previous #1 sector it overtook (e.g. "NIFTY IT")
+  isFreshRank1: boolean; // True if fresh takeover (rotated into #1 recently / after open)
+  rank1DurationMin: number | null; // Minutes held at Rank #1
+  enteredTop3AtIst: string | null; // Exact IST time this sector entered Top 3 (CE or PE)
   stockCount: number;
   ceWatchCount: number;
   peWatchCount: number;
   confirmedDirection: Side | null;
+}
+
+export interface SectorRankChangeEvent {
+  id: string;
+  sessionDateIso: string;
+  side: Side; // Strictly separate CE #1 vs PE #1 changes
+  timeIst: string;
+  fromSector: string | null;
+  toSector: string;
+  pctChange: number;
+  postOpenMovePct: number;
+  source: 'LIVE' | 'INTRADAY_5M';
 }
 
 export interface BreakoutAlert {
@@ -593,6 +646,7 @@ export interface MarketSnapshotResponse {
   deliveryDaysLoaded: number;
   stocks: StockAnalyticsRow[];
   sectorIndices: SectorIndexSummary[];
+  sectorRotationLog?: SectorRankChangeEvent[];
   alerts: BreakoutAlert[];
   strictAlertConfig?: StrictAlertEngineConfig;
 }
@@ -948,6 +1002,8 @@ export interface W1W4RecordEntry {
   firstWindow: W1W4WindowId;
   windowsVisited: W1W4WindowId[];
   windowEntryTimes?: Partial<Record<W1W4WindowId, string>>;
+  windowLatestEntryTimes?: Partial<Record<W1W4WindowId, string>>;
+  windowTimeline?: Array<{ window: W1W4WindowId; timeIst: string; spotPrice?: number }>;
   currentWindowSinceIst?: string | null;
   reEntryCount?: number;
   minutesInW1: number;
@@ -962,6 +1018,7 @@ export interface W1W4RecordEntry {
   bestMovePct: number;
   worstMovePct: number;
   currentMovePct: number;
+  peakPriceTimeIst?: string | null;
   entryGapPct?: number;
   entryFromOpenPct?: number;
   entryPinchHold?: PinchHold;
@@ -989,11 +1046,28 @@ export interface W1W4RecordEntry {
   atmOptionEntryEst: number;
   atmOptionCurrentEst: number;
   atmOptionBestEst?: number;
+  atmOptionWorstEst?: number;
   optionPnlPerShare?: number;
   optionPnlPct?: number;
+  peakOptionPnlPerShare?: number;
+  peakOptionPnlPct?: number;
   estLotPnlRs?: number;
   bestEstLotPnlRs?: number;
+  maxDrawdownLotPnlRs?: number;
   optionPricingModelVersion?: number;
+  optionPriceSource?: 'LIVE_EXCHANGE' | 'ESTIMATED_BS';
+  // Rich analytical context captured at W1–W4 entry for post-session CSV analysis
+  entrySectorRank?: string | null; // e.g. "CE #1", "PE #2"
+  entrySectorRank1SinceIst?: string | null;
+  entrySwingCoil?: string | null; // e.g. "4/4 TRIGGERED", "3/4 COIL", "NONE"
+  entryDailyRsi6?: number | null;
+  entryRsi15m?: number | null;
+  entryH1OptRsi5?: number | null;
+  entryTurnoverCr?: number | null;
+  entryRvolPercentile?: number | null;
+  entryTurnoverPercentile?: number | null;
+  entrySupertrendAligned?: boolean | null;
+  entryOptionAboveR1?: boolean | null;
   liveSide?: Side;
   lastSeenIst: string;
 }
@@ -1125,6 +1199,12 @@ export interface W1W4AllDaysResponse {
   records: W1W4RecordEntry[];
 }
 
+export interface W1W4WindowTransitionItem {
+  window: W1W4WindowId;
+  timeIst: string;
+  spotPrice?: number;
+}
+
 export interface W1W4LiveTimingItem {
   symbol: string;
   side: Side;
@@ -1133,15 +1213,35 @@ export interface W1W4LiveTimingItem {
   firstWindow: W1W4WindowId;
   currentWindow: W1W4WindowId | null;
   currentWindowSinceIst: string;
+  windowEntryTimes: Partial<Record<W1W4WindowId, string>>;
+  windowLatestEntryTimes: Partial<Record<W1W4WindowId, string>>;
+  minutesByWindow: Record<W1W4WindowId, number>;
+  windowsVisited: W1W4WindowId[];
+  windowTimeline: W1W4WindowTransitionItem[];
   totalMinutes: number;
   active: boolean;
+  entryPrice?: number;
+  bestPrice?: number;
+  worstPrice?: number;
+  dayLow?: number;
+  dayHigh?: number;
+  atmStrike?: number;
+  bestMovePct?: number;
+  optBottomTimeIst?: string | null;
+  peakPriceTimeIst?: string | null;
   estLotPnlRs: number;
+  bestEstLotPnlRs: number;
+  peakOptionPnlPct?: number;
   atmOptionEntryEst: number;
   atmOptionCurrentEst: number;
+  atmOptionBestEst: number;
+  source?: 'LIVE' | 'SAVED_SESSION' | 'FALLBACK';
 }
 
 export interface W1W4LiveTimingResponse {
   date: string;
+  sessionDate: string;
+  isLatestSessionFallback: boolean;
   istTime: string;
   bySymbolSide: Record<string, W1W4LiveTimingItem>;
 }
@@ -1150,3 +1250,489 @@ export interface W1W4DaysListResponse {
   status: W1W4RecorderStatus;
   days: Array<{ date: string; count: number; activeCount: number }>;
 }
+
+export type ArchiveEventCategory =
+  | 'W1_W4_WINDOW'
+  | 'IMP_GOLD'
+  | 'IMP_POSITIONAL'
+  | 'CANDLE_STREAK'
+  | 'ALERT';
+
+export interface RecordedSessionEvent {
+  id: string;
+  date: string;
+  timeIst: string;
+  tsMs: number;
+  lastUpdatedMs?: number;
+  category: 'IMP_GOLD' | 'IMP_STRENGTHENING' | 'CANDLE_STREAK' | 'ALERT';
+  symbol: string;
+  side: Side;
+  sector: string;
+  stageLabel: string;
+  spotLtp: number;
+  spotBest?: number;
+  spotWorst?: number;
+  spotLatest?: number;
+  atmStrike: number | null;
+  lotSize?: number | null;
+  optionLtp: number | null;
+  optionBest?: number | null;
+  optionWorst?: number | null;
+  optionLatest?: number | null;
+  optionPriceSource?: 'LIVE_EXCHANGE' | 'ESTIMATED_BS';
+  score: number | null;
+  conditions: string | null;
+  cashPivot: string | null;
+  optionPivot: string | null;
+  rvol: number | null;
+  rvolPercentile?: number | null;
+  turnoverCr?: number | null;
+  turnoverPercentile?: number | null;
+  gapPct?: number | null;
+  postOpenMovePct?: number | null;
+  dailyRsi6?: number | null;
+  intradayRsi15m?: number | null;
+  h1OptRsi5?: number | null;
+  supertrendAligned?: boolean | null;
+  optionAboveR1?: boolean | null;
+  sectorRank?: string | null;
+  sectorRank1SinceIst?: string | null;
+  swingCoilStatus?: string | null;
+  levelGuyRoomPts?: number | null;
+  levelGuySource?: string | null;
+  holdMinutes?: number | null;
+  peakPriceTimeIst?: string | null;
+  bestLotPnlRs?: number | null;
+  latestLotPnlRs?: number | null;
+  maxDrawdownLotPnlRs?: number | null;
+  details: string;
+}
+
+export interface UnifiedRecordedRow {
+  weekStart: string;
+  weekEnd: string;
+  weekLabel: string;
+  date: string;
+  dayShort: string;
+  timeIst: string;
+  category: ArchiveEventCategory;
+  symbol: string;
+  side: Side;
+  sector: string;
+  sectorRank?: string;
+  sectorRank1SinceIst?: string;
+  stageOrWindow: string;
+  // Separate W1–W4 window entry times & durations for effortless Excel/Python analysis
+  w1FirstTimeIst?: string;
+  w2FirstTimeIst?: string;
+  w3FirstTimeIst?: string;
+  w4FirstTimeIst?: string;
+  latestReEntryTimeIst?: string;
+  reEntryCount?: number | null;
+  w1Min?: number | null;
+  w2Min?: number | null;
+  w3Min?: number | null;
+  w4Min?: number | null;
+  // Pre-breakout & indicator context at detection
+  swingCoilStatus?: string;
+  gapPct?: number | null;
+  postOpenMovePct?: number | null;
+  dailyRsi6?: number | null;
+  intradayRsi15m?: number | null;
+  h1OptRsi5?: number | null;
+  rvol: number | null;
+  rvolPercentile?: number | null;
+  turnoverCr?: number | null;
+  turnoverPercentile?: number | null;
+  supertrendAligned?: string;
+  optionAboveR1?: string;
+  levelGuyRoomPts?: number | null;
+  // Spot & ATM Option MFE / MAE / Net outcomes across ALL categories
+  spotAtDetect: number | null;
+  spotLatestOrBest: number | null;
+  spotWorst?: number | null;
+  spotLatest?: number | null;
+  spotMfePct?: number | null;
+  spotMaePct?: number | null;
+  spotNetPct?: number | null;
+  atmStrike: number | null;
+  lotSize?: number | null;
+  optAtDetect: number | null;
+  optLatestOrBest: number | null;
+  optWorst?: number | null;
+  optLatest?: number | null;
+  optPriceSource?: string;
+  score: number | null;
+  conditions: string;
+  pivotSummary: string;
+  holdMinutes: number | null;
+  peakPriceTimeIst?: string | null;
+  estLotPnlRs: number | null;
+  bestLotPnlRs?: number | null;
+  maxDrawdownLotPnlRs?: number | null;
+  isSub1mFlicker?: string;
+  details: string;
+}
+
+export interface WeeklyDaySlot {
+  dateIso: string;
+  dayNum: string;
+  monthShort: string;
+  dayShort: string;
+  isToday: boolean;
+  isHoliday: boolean;
+  hasData: boolean;
+  w1w4Count: number;
+  goldCount: number;
+  positionalCount: number;
+  candleStreakCount: number;
+  alertEventCount: number;
+  totalRecorded: number;
+}
+
+export interface TradingWeekBucket {
+  weekStart: string; // Monday YYYY-MM-DD
+  weekEnd: string; // Friday YYYY-MM-DD
+  weekLabel: string; // e.g. "30 Nov – 04 Dec 2026"
+  dayRangeShort: string; // e.g. "30 · 01 · 02 · 03 · 04"
+  isCurrentWeek: boolean;
+  savedDaysCount: number;
+  totalRecorded: number;
+  w1w4Count: number;
+  goldCount: number;
+  candleStreakCount: number;
+  alertEventCount: number;
+  days: WeeklyDaySlot[]; // Exactly 5 trading days (Mon–Fri)
+}
+
+export interface WeeklyCatalogResponse {
+  todayIso: string;
+  istTime: string;
+  isRecordingNow: boolean;
+  recordingWindowLabel: string;
+  totalSavedDays: number;
+  totalWeeks: number;
+  totalRecordedItems: number;
+  savedDates: string[];
+  last5Sessions: WeeklyDaySlot[]; // Latest 5 saved trading sessions, ordered chronologically (oldest -> newest)
+  weeks: TradingWeekBucket[];
+}
+
+export interface ArchiveTimelineResponse {
+  mode: 'day' | 'week' | 'last5' | 'all';
+  label: string;
+  datesIncluded: string[];
+  totalCount: number;
+  categoryCounts: Record<ArchiveEventCategory, number>;
+  rows: UnifiedRecordedRow[];
+}
+
+export type SwingCoilTier = 'READY_4_OF_4' | 'COIL_3_OF_4';
+export type SwingCoilLiveStatus = 'TRIGGERED' | 'TESTING' | 'ARMED' | 'FAILED';
+
+export interface SwingCoilSignal {
+  symbol: string;
+  sector: string;
+  side: Side; // 'CE' (bullish coil under swing high) | 'PE' (bearish coil above swing low)
+  tier: SwingCoilTier;
+  scoreOf4: 3 | 4;
+  basisDateIso: string; // Completed trading day close this coil was computed from
+  basisClose: number;
+  triggerPrice: number; // Unbroken Swing High (CE) or Swing Low (PE)
+  triggerPivotDateIso: string;
+  invalidationPrice: number | null; // Last Swing Low (CE) or Swing High (PE)
+  distToTriggerAtClosePct: number; // % distance at basis close (0..4.5%)
+  distToTriggerLivePct: number; // % remaining live (<= 0 means already broken!)
+  moveBeyondTriggerPct: number; // Positive when live LTP has broken past triggerPrice
+  vol3ToVol20: number; // Average 3d vol / prior 20d vol (< 1.0 = QUIET)
+  closePos: number; // 0..1 position of close within day's range (>=0.80 CE / <=0.20 PE)
+  conditions: {
+    near: boolean;
+    quiet: boolean;
+    strongClose: boolean;
+    structureAligned: boolean; // HL for CE, LH for PE
+  };
+  liveStatus: SwingCoilLiveStatus;
+  triggeredLive: boolean;
+  triggeredAtIst: string | null;
+  liveLtp: number;
+  liveDayHigh: number;
+  liveDayLow: number;
+  liveChangePct: number;
+  liveRvol: number | null;
+  optionSymbol: string;
+  optionStrike: number;
+  optionLtp: number;
+  optionAboveR1: boolean;
+  isGoldNow: boolean;
+  goldRank: number | null;
+  positionalScore: number | null;
+}
+
+export interface SwingCoilFunnelRow {
+  label: string;
+  perDay: number;
+  brokePct: number;
+  gainGe3Pct: number;
+  median3dRetPct: number;
+  upRatePct: number;
+  sampleCount: number;
+}
+
+export interface SwingCoilHistoryPick {
+  symbol: string;
+  sector: string;
+  side: Side;
+  tier: SwingCoilTier;
+  distPct: number;
+  vol3ToVol20: number;
+  triggerPrice: number;
+  done: boolean;
+  broke: boolean;
+  maxGainPct: number | null;
+  ret3dPct: number | null;
+}
+
+export interface SwingCoilHistoryDay {
+  dateIso: string;
+  totalPicks: number;
+  ready4Count: number;
+  coil3Count: number;
+  picks: SwingCoilHistoryPick[];
+}
+
+export interface SwingCoilWatchlistResponse {
+  generatedAtIst: string;
+  todayBasisDateIso: string | null;
+  nextBasisDateIso: string | null;
+  universeEvaluated: number;
+  backtestSessions: number;
+  backtestDateFrom: string | null;
+  backtestDateTo: string | null;
+  breakoutMedianVolXCe: number | null;
+  breakoutMedianVolXPe: number | null;
+  todayActiveCoils: SwingCoilSignal[];
+  nextSessionCoils: SwingCoilSignal[];
+  funnelCe: SwingCoilFunnelRow[];
+  funnelPe: SwingCoilFunnelRow[];
+  recentHistoryCe: SwingCoilHistoryDay[];
+  recentHistoryPe: SwingCoilHistoryDay[];
+}
+
+export type ThreeVolTimeframe = '5m' | '15m' | '1h' | '1D';
+export type ThreeVolTimeMode = 'Cumulative' | 'Regular';
+
+export interface ThreeVolBarPoint {
+  time: string;
+  ts: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  // 1. Official Relative Volume at Time
+  timeRvol: number | null;
+  currentTimeVol: number;
+  pastTimeVol: number | null;
+  // 2. Classic veryfid Relative Volume
+  classicAvg: number | null;
+  classicRvol: number | null;
+  sma20: number | null;
+  lsma50: number | null;
+  hullMa: number | null;
+  almaVol: number | null;
+  stdVol21: number | null;
+  zlsmaDiff: number | null;
+  isAnomaly: boolean;
+  entrySignal: boolean;
+  increasedVolume: boolean;
+  // 3. Flux SuperTrend(10,3) + Directional RV + Gaussian KDE
+  stValue: number | null;
+  stDirection: 'BULL' | 'BEAR';
+  buyRv: number | null;
+  sellRv: number | null;
+  fluxKdePct: number | null;
+  bullSignal: boolean;
+  bearSignal: boolean;
+}
+
+export interface ThreeVolStockRow {
+  symbol: string;
+  sector: string;
+  tier: CapTier;
+  ltp: number;
+  liveChangePct: number;
+  dayVolume: number;
+  barTimeIst: string;
+  // 1. Official Relative Volume at Time (10D anchor)
+  timeRvol: number | null;
+  currentTimeVol: number;
+  pastTimeVol: number | null;
+  sessionsCompared: number;
+  // 2. Classic veryfid Relative Volume (30-bar previous SMA)
+  classicRvol: number | null;
+  classicAvg: number | null;
+  barVolume: number;
+  lsma50: number | null;
+  stdVol21: number | null;
+  zlsmaDiff: number | null;
+  isAnomaly: boolean;
+  entrySignal: boolean;
+  entrySources: string[]; // e.g. ['LSMA50', 'LSMA21', 'LSMA6']
+  increasedVolume: boolean;
+  isGreenBar: boolean;
+  // 3. Flux SuperTrend(10,3) + Directional RV + Gaussian KDE
+  stValue: number | null;
+  stDirection: 'BULL' | 'BEAR';
+  distToStPct: number | null;
+  buyRv: number | null;
+  sellRv: number | null;
+  activeDirRv: number | null;
+  fluxKdePct: number | null;
+  kdeBullSamples: number;
+  kdeBearSamples: number;
+  freshBullSignal: boolean;
+  freshBearSignal: boolean;
+  lastSignalSide: 'BULL' | 'BEAR' | null;
+  lastSignalTimeIst: string | null;
+  lastSignalBarsAgo: number | null;
+  lastSignalKdePct: number | null;
+}
+
+export interface ThreeVolScannerResponse {
+  generatedAtIst: string;
+  timeframe: ThreeVolTimeframe;
+  timeMode: ThreeVolTimeMode;
+  timeLength: number;
+  avgLength: number;
+  kdeThresholdPct: number;
+  thresholdEnabled: boolean;
+  universeEvaluated: number;
+  summary: {
+    timeRvolGt15Count: number;
+    classicRvolGt15Count: number;
+    anomalyCount: number;
+    entrySignalCount: number;
+    freshBullCount: number;
+    freshBearCount: number;
+    highKdeCount: number;
+  };
+  rows: ThreeVolStockRow[];
+}
+
+export interface ThreeVolSeriesResponse {
+  symbol: string;
+  sector: string;
+  timeframe: ThreeVolTimeframe;
+  timeMode: ThreeVolTimeMode;
+  generatedAtIst: string;
+  summary: ThreeVolStockRow | null;
+  bars: ThreeVolBarPoint[];
+}
+
+export type BreakoutHorizonBucket =
+  | '52W_BREAK'
+  | '6M_BREAK'
+  | '3M_BREAK'
+  | '2M_BREAK'
+  | '1M_BREAK'
+  | 'NEAR_52W'
+  | 'SHORT_TERM'
+  | 'NONE';
+
+export interface BreakoutHorizonRow {
+  symbol: string;
+  sector: string;
+  sectorIndex?: string;
+  tier: CapTier;
+  side: Side; // Active breakout direction (or live day direction if no breakout)
+  liveDaySide: Side;
+  ltp: number;
+  prevClose: number;
+  dayHigh: number;
+  dayLow: number;
+  liveChangePct: number;
+  gapPct: number;
+  rvolTm20: number | null;
+  turnoverCr: number;
+  cashShares: number;
+  rsi6Daily: number | null;
+  rsi5_1hOpt: number | null;
+  lotSize: number;
+  optionSymbol: string;
+  optionStrike: number;
+  optionSide: Side;
+  optionLtp: number;
+  est1Lot3PctRs: number;
+  priority: GapPriority;
+  positionalTier: PositionalPriorityTier | null;
+  candleStreak5m: number; // Max live/peak 5m RSI(9) streak (0..8) for 3-place confluence matching
+  // Real trading-day breakout span across full 2Y NSE daily history
+  historyDaysAvailable: number;
+  breakoutDays: number; // Exact consecutive prior trading days exceeded by live LTP
+  intradayPeakBreakoutDays: number; // Same using today's Day High (CE) / Day Low (PE)
+  ceBreakoutDays: number;
+  peBreakoutDays: number;
+  breakoutMonthsApprox: number; // breakoutDays / 21
+  breakoutSpanLabel: string; // e.g. "2Y High (495D)", "52W+ (268D)", "3.1M (65D)", "2.1M (44D)", "20D (1M)"
+  brokenLevelPrice: number | null; // Highest prior high broken (CE) or lowest prior low broken (PE)
+  pctBeyondBrokenLevel: number | null;
+  lastHigherOrLowerDateIso: string | null; // Last date price was higher (CE) or lower (PE); null = full-history extreme
+  lastHigherOrLowerPrice: number | null;
+  horizonBucket: BreakoutHorizonBucket;
+  // 52-Week (252 trading days) High / Low & Proximity
+  prior52wHigh: number;
+  prior52wLow: number;
+  high52w: number;
+  low52w: number;
+  high52wDateIso: string | null;
+  low52wDateIso: string | null;
+  distTo52wHighPct: number; // >= 0 means breaking above prior 52W High; -1.5 means 1.5% below 52W High
+  distTo52wLowPct: number; // <= 0 means breaking below prior 52W Low; +1.5 means 1.5% above 52W Low
+  range52wPosPct: number; // 0..100 position within 52W range
+  isNew52wHigh: boolean;
+  isNew52wLow: boolean;
+  touched52wHighToday: boolean;
+  touched52wLowToday: boolean;
+  isNear52wHigh: boolean; // Within 3% below prior 52W High
+  isNear52wLow: boolean; // Within 3% above prior 52W Low
+  isAllHistoryHigh: boolean;
+  isAllHistoryLow: boolean;
+  // Multi-horizon exact price checkpoints (prior completed trading days)
+  high20d: number | null;
+  low20d: number | null;
+  high42d: number | null; // ~2 Months
+  low42d: number | null;
+  high63d: number | null; // ~3 Months
+  low63d: number | null;
+  high126d: number | null; // ~6 Months
+  low126d: number | null;
+  broke20d: boolean;
+  broke42d: boolean;
+  broke63d: boolean;
+  broke126d: boolean;
+  broke252d: boolean;
+}
+
+export interface BreakoutHorizonResponse {
+  generatedAtIst: string;
+  universeEvaluated: number;
+  avgHistoryDays: number;
+  maxHistoryDays: number;
+  summary: {
+    new52wHighCount: number;
+    new52wLowCount: number;
+    near52wHighCount: number;
+    near52wLowCount: number;
+    break6mPlusCount: number;
+    break3mPlusCount: number;
+    break2mPlusCount: number;
+    break1mPlusCount: number;
+    ceBreak20dCount: number;
+    peBreak20dCount: number;
+  };
+  rows: BreakoutHorizonRow[];
+}
+
+
+

@@ -1,0 +1,16 @@
+{
+  "DIXON:CE": {
+    "sessionDateIso": "2026-12-04",
+    "side": "CE",
+    "streak6Ms": 1796375700000,
+    "streak6Ist": "14:45:00",
+    "streak6OptLtp": 502.65,
+    "streak7Ms": 1796376000000,
+    "streak7Ist": "14:50:00",
+    "streak7OptLtp": 515.79,
+    "streak8Ms": 1796376600000,
+    "streak8Ist": "15:00:00",
+    "streak8OptLtp": 538.11,
+    "peakCount": 8
+  }
+}

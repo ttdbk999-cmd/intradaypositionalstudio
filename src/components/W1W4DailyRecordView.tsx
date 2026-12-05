@@ -1,9 +1,11 @@
 import {
+  Archive,
   BarChart3,
   Calendar,
   CheckCircle2,
   ClipboardList,
   Clock,
+  Crown,
   Download,
   FileJson,
   FileSpreadsheet,
@@ -28,12 +30,13 @@ import {
 import { useStockHover } from './StockHoverChart.js';
 import { W1W4DailyReportPanel } from './W1W4DailyReportPanel.js';
 import { W1W4ProfitAnalyzerPanel } from './W1W4ProfitAnalyzerPanel.js';
+import { WeeklyArchivePanel } from './WeeklyArchivePanel.js';
 
 interface W1W4DailyRecordViewProps {
   onSelectStock: (symbol: string) => void;
 }
 
-type W1W4SubView = 'WINDOWS' | 'DAILY_REPORT' | 'ANALYZER';
+type W1W4SubView = 'WINDOWS' | 'WEEKLY_ARCHIVE' | 'DAILY_REPORT' | 'ANALYZER';
 type TimeBandFilter = 'FULL_DAY' | 'OPEN_945' | 'MORN_1030' | 'MIDDAY' | 'AFTERNOON';
 
 const TIME_BAND_OPTIONS: Array<{
@@ -42,8 +45,8 @@ const TIME_BAND_OPTIONS: Array<{
   minStart: number;
   minEnd: number;
 }> = [
-  { id: 'FULL_DAY', label: 'Full Day 09:15–15:30', minStart: 0, minEnd: 1440 },
-  { id: 'OPEN_945', label: '09:15–09:45', minStart: 9 * 60 + 15, minEnd: 9 * 60 + 45 },
+  { id: 'FULL_DAY', label: 'Full Day 09:08–15:30', minStart: 0, minEnd: 1440 },
+  { id: 'OPEN_945', label: '09:08–09:45', minStart: 9 * 60 + 8, minEnd: 9 * 60 + 45 },
   { id: 'MORN_1030', label: '09:45–10:30', minStart: 9 * 60 + 45, minEnd: 10 * 60 + 30 },
   { id: 'MIDDAY', label: '10:30–13:30', minStart: 10 * 60 + 30, minEnd: 13 * 60 + 30 },
   { id: 'AFTERNOON', label: '13:30–15:30', minStart: 13 * 60 + 30, minEnd: 15 * 60 + 35 },
@@ -204,7 +207,7 @@ export const W1W4DailyRecordView: React.FC<W1W4DailyRecordViewProps> = ({ onSele
     (rows: W1W4RecordEntry[]) =>
       [...rows].sort((a, b) => {
         if (sortMode === 'PNL') {
-          return (b.estLotPnlRs ?? 0) - (a.estLotPnlRs ?? 0);
+          return (b.bestEstLotPnlRs ?? b.estLotPnlRs ?? 0) - (a.bestEstLotPnlRs ?? a.estLotPnlRs ?? 0);
         }
         if (sortMode === 'LATEST_ARRIVAL') {
           return b.entryTimeIst.localeCompare(a.entryTimeIst);
@@ -212,7 +215,7 @@ export const W1W4DailyRecordView: React.FC<W1W4DailyRecordViewProps> = ({ onSele
         if (sortMode === 'ACTIVE_FIRST') {
           if (a.active !== b.active) return a.active ? -1 : 1;
           if (a.active && b.active) {
-            return (b.estLotPnlRs ?? 0) - (a.estLotPnlRs ?? 0);
+            return (b.bestEstLotPnlRs ?? b.estLotPnlRs ?? 0) - (a.bestEstLotPnlRs ?? a.estLotPnlRs ?? 0);
           }
           return b.totalMinutes - a.totalMinutes;
         }
@@ -306,26 +309,23 @@ export const W1W4DailyRecordView: React.FC<W1W4DailyRecordViewProps> = ({ onSele
               <th className="py-2 px-2.5">Arrived (IST) · Entry Timing</th>
               <th className="py-2 px-2.5">Window Path &amp; Clock</th>
               <th className="py-2 px-2.5 text-right">Hold (W1/W2/W3/W4)</th>
-              <th className="py-2 px-2.5 text-right">Entry → Live</th>
-              <th className="py-2 px-2.5 text-right">Best / Worst</th>
+              <th className="py-2 px-2.5 text-right">Entry → Peak Spot</th>
+              <th className="py-2 px-2.5 text-right">Peak Move / Peak Time</th>
               <th className="py-2 px-2.5 text-right">RVOL</th>
               <th className="py-2 px-2.5">Level Guy</th>
-              <th className="py-2 px-2.5 text-right">Locked ATM Opt · 1-Lot P&amp;L</th>
+              <th className="py-2 px-2.5 text-right">Locked ATM Opt · Peak 1-Lot Profit</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-800/70 font-mono-num">
             {rows.map((r) => {
-              const optDiff =
-                r.optionPnlPerShare ??
-                Number((r.atmOptionCurrentEst - r.atmOptionEntryEst).toFixed(2));
-              const optPct =
-                r.optionPnlPct ??
+              const peakOpt = r.atmOptionBestEst ?? r.atmOptionCurrentEst;
+              const peakOptDiff = Math.max(0, Number((peakOpt - r.atmOptionEntryEst).toFixed(2)));
+              const peakOptPct =
+                r.peakOptionPnlPct ??
                 (r.atmOptionEntryEst > 0
-                  ? Number(((optDiff / r.atmOptionEntryEst) * 100).toFixed(1))
+                  ? Number(((peakOptDiff / r.atmOptionEntryEst) * 100).toFixed(1))
                   : 0);
-              const lotPnl = r.estLotPnlRs ?? null;
-              const bestLotPnl = r.bestEstLotPnlRs ?? null;
-              const isProfit = optDiff >= 0;
+              const bestLotPnl = Math.max(0, r.bestEstLotPnlRs ?? r.estLotPnlRs ?? 0);
               const cue = getEntryTimingCue(r.entryMinutesOfDay, r.totalMinutes, r.active);
               const cueColor =
                 cue.tone === 'emerald'
@@ -335,10 +335,9 @@ export const W1W4DailyRecordView: React.FC<W1W4DailyRecordViewProps> = ({ onSele
                   : cue.tone === 'amber'
                   ? 'text-amber-300'
                   : 'text-rose-300';
-              const winEnteredAt =
-                (r.active && r.currentWindowSinceIst) ||
-                r.windowEntryTimes?.[winId] ||
-                r.entryTimeIst;
+              // Always keep the immutable first window entry time (never overwrite with re-entry timestamps)
+              const winEnteredAt = r.windowEntryTimes?.[winId] || r.entryTimeIst;
+              const isGoldStock = r.positionalTier === 'HIGH_PRIORITY';
 
               return (
                 <tr
@@ -348,11 +347,21 @@ export const W1W4DailyRecordView: React.FC<W1W4DailyRecordViewProps> = ({ onSele
                     dismissHover();
                     onSelectStock(r.symbol);
                   }}
-                  className="hover:bg-slate-800/45 transition-colors cursor-pointer"
+                  className={`transition-colors cursor-pointer ${
+                    isGoldStock
+                      ? 'bg-amber-950/20 hover:bg-amber-950/35 border-l-2 border-l-amber-400'
+                      : 'hover:bg-slate-800/45'
+                  }`}
                 >
                   <td className="py-2 px-2.5">
                     <div className="flex items-center gap-1.5">
-                      <span className="font-sans font-semibold text-slate-100">{r.symbol}</span>
+                      <span
+                        className={`font-sans font-semibold ${
+                          isGoldStock ? 'text-amber-200' : 'text-slate-100'
+                        }`}
+                      >
+                        {r.symbol}
+                      </span>
                       <span
                         className={`text-[10.5px] font-semibold ${
                           r.side === 'CE' ? 'text-emerald-400' : 'text-rose-400'
@@ -360,6 +369,12 @@ export const W1W4DailyRecordView: React.FC<W1W4DailyRecordViewProps> = ({ onSele
                       >
                         {r.side}
                       </span>
+                      {isGoldStock && (
+                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded border border-amber-400/80 bg-amber-500/20 text-[9.5px] font-mono-num font-bold text-amber-300">
+                          <Crown className="w-2.5 h-2.5 text-amber-400" />
+                          GOLD
+                        </span>
+                      )}
                       {r.liveSide && r.liveSide !== r.side && (
                         <span className="text-[10px] font-mono-num text-amber-300">
                           (Now {r.liveSide})
@@ -421,17 +436,13 @@ export const W1W4DailyRecordView: React.FC<W1W4DailyRecordViewProps> = ({ onSele
                   <td className="py-2 px-2.5 text-right">
                     <div className="text-slate-300">
                       ₹{r.entryPrice.toFixed(2)} →{' '}
-                      <span className="text-slate-100 font-semibold">
-                        ₹{r.currentPrice.toFixed(2)}
+                      <span className="text-emerald-300 font-semibold">
+                        ₹{r.bestPrice.toFixed(2)}
                       </span>
                     </div>
-                    <div
-                      className={`text-[10.5px] ${
-                        r.currentMovePct >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                      }`}
-                    >
-                      {r.currentMovePct >= 0 ? '+' : ''}
-                      {r.currentMovePct.toFixed(2)}%
+                    <div className="text-[10px] text-slate-400">
+                      {r.side === 'CE' ? 'Low' : 'High'} ₹{r.worstPrice.toFixed(2)}
+                      {r.worstMovePct < 0 ? ` (${r.worstMovePct.toFixed(1)}%)` : ''}
                     </div>
                   </td>
 
@@ -439,8 +450,8 @@ export const W1W4DailyRecordView: React.FC<W1W4DailyRecordViewProps> = ({ onSele
                     <div className="text-emerald-400 font-semibold">
                       +{r.bestMovePct.toFixed(2)}%
                     </div>
-                    <div className="text-rose-400 text-[10.5px]">
-                      {r.worstMovePct.toFixed(2)}%
+                    <div className="text-sky-300 text-[10.5px]">
+                      @ {r.peakPriceTimeIst ?? r.entryTimeIst}
                     </div>
                   </td>
 
@@ -481,40 +492,19 @@ export const W1W4DailyRecordView: React.FC<W1W4DailyRecordViewProps> = ({ onSele
                       ) : null}
                     </div>
                     <div className="text-[10.5px] text-slate-300">
-                      ₹{r.atmOptionEntryEst.toFixed(1)} →{' '}
-                      <span
-                        className={
-                          isProfit
-                            ? 'text-emerald-300 font-semibold'
-                            : 'text-rose-300 font-semibold'
-                        }
-                      >
-                        ₹{r.atmOptionCurrentEst.toFixed(1)}
+                      <span className="text-rose-300">₹{r.atmOptionEntryEst.toFixed(2)}</span> →{' '}
+                      <span className="text-emerald-300 font-semibold">
+                        ₹{peakOpt.toFixed(2)}
                       </span>{' '}
-                      <span className={isProfit ? 'text-emerald-400' : 'text-rose-400'}>
-                        ({optPct >= 0 ? '+' : ''}
-                        {optPct.toFixed(0)}%)
+                      <span className="text-emerald-400">
+                        (+{peakOptPct.toFixed(0)}%)
                       </span>
                     </div>
-                    {lotPnl !== null && (
-                      <div className="text-[10.5px]">
-                        <span
-                          className={
-                            lotPnl >= 0
-                              ? 'text-emerald-400 font-semibold'
-                              : 'text-rose-400 font-semibold'
-                          }
-                        >
-                          {lotPnl >= 0 ? '+' : '-'}₹
-                          {Math.abs(lotPnl).toLocaleString('en-IN')}
-                        </span>
-                        {bestLotPnl !== null && bestLotPnl > lotPnl && (
-                          <span className="text-slate-400 ml-1">
-                            · Peak +₹{Math.max(0, bestLotPnl).toLocaleString('en-IN')}
-                          </span>
-                        )}
-                      </div>
-                    )}
+                    <div className="text-[10.5px]">
+                      <span className="text-emerald-400 font-semibold">
+                        Peak +₹{bestLotPnl.toLocaleString('en-IN')}
+                      </span>
+                    </div>
                   </td>
                 </tr>
               );
@@ -555,8 +545,8 @@ export const W1W4DailyRecordView: React.FC<W1W4DailyRecordViewProps> = ({ onSele
               )}
             </div>
             <div className="text-[11px] text-slate-400 font-mono-num">
-              Full-day IST arrival tracking (09:15–15:30) · Click any stock row for the ATM Option
-              Price Chart with DARK/LIGHT Levels
+              Full-day IST arrival tracking (09:08–15:30) · Auto-saves 5-day trading weeks (W1–W4,
+              IMP GOLD, Candles 6/7/8 &amp; Alerts)
             </div>
           </div>
 
@@ -635,18 +625,19 @@ export const W1W4DailyRecordView: React.FC<W1W4DailyRecordViewProps> = ({ onSele
 
             <button
               type="button"
-              onClick={() => triggerDownload('/api/w1w4-records/export-all')}
-              className="h-8 px-2.5 rounded border border-slate-700 bg-[#0B1120] hover:border-slate-600 text-xs text-slate-200 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              onClick={() => triggerDownload('/api/archives/download-csv?mode=all')}
+              title="Download EVERYTHING recorded across all 5-day weeks (W1-W4, IMP GOLD, Positional, Candles 6/7/8 & Alerts with exact IST times)"
+              className="h-8 px-3 rounded border border-emerald-500/80 bg-emerald-600/20 hover:bg-emerald-600/35 text-xs font-semibold text-emerald-200 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
-              <FileSpreadsheet className="w-3.5 h-3.5 text-slate-400" />
-              <span>All Days CSV</span>
+              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-300" />
+              <span>Download Everything (All Weeks)</span>
             </button>
           </div>
         </div>
 
         {/* Sub-View Mode Tabs */}
         <div className="pt-2.5 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
-          <div className="inline-flex rounded border border-slate-800 bg-[#0B1120] p-1 gap-1 text-xs">
+          <div className="inline-flex flex-wrap rounded border border-slate-800 bg-[#0B1120] p-1 gap-1 text-xs">
             <button
               type="button"
               onClick={() => setSubView('WINDOWS')}
@@ -658,6 +649,18 @@ export const W1W4DailyRecordView: React.FC<W1W4DailyRecordViewProps> = ({ onSele
             >
               <ClipboardList className="w-3.5 h-3.5" />
               <span>W1 / W2 / W3 / W4 Windows</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubView('WEEKLY_ARCHIVE')}
+              className={`px-3 py-1.5 rounded inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors ${
+                subView === 'WEEKLY_ARCHIVE'
+                  ? 'bg-amber-600 text-slate-950 font-semibold'
+                  : 'text-amber-300 hover:text-amber-100'
+              }`}
+            >
+              <Archive className="w-3.5 h-3.5" />
+              <span>5-Day Weekly Archive &amp; Full Log</span>
             </button>
             <button
               type="button"
@@ -691,6 +694,15 @@ export const W1W4DailyRecordView: React.FC<W1W4DailyRecordViewProps> = ({ onSele
           </div>
         </div>
       </div>
+
+      {/* Sub-View 1B: 5-Day Weekly Rolling Archive & Full Recorded Log */}
+      {subView === 'WEEKLY_ARCHIVE' && (
+        <WeeklyArchivePanel
+          selectedDate={activeDate}
+          onSelectDate={(d) => setSelectedDate(d)}
+          onSelectStock={onSelectStock}
+        />
+      )}
 
       {/* Sub-View 2: Daily Report */}
       {subView === 'DAILY_REPORT' && (
@@ -735,8 +747,8 @@ export const W1W4DailyRecordView: React.FC<W1W4DailyRecordViewProps> = ({ onSele
             {WINDOW_META.map((meta) => {
               const wRows = groupedByWindow[meta.id];
               const wActive = wRows.filter((r) => r.active).length;
-              const wNetPnl = wRows.reduce((acc, r) => acc + (r.estLotPnlRs ?? 0), 0);
-              const wPeakPnl = wRows.reduce((acc, r) => acc + (r.bestEstLotPnlRs ?? 0), 0);
+              const wGoldCount = wRows.filter((r) => r.positionalTier === 'HIGH_PRIORITY').length;
+              const wPeakPnl = wRows.reduce((acc, r) => acc + Math.max(0, r.bestEstLotPnlRs ?? r.estLotPnlRs ?? 0), 0);
               const isSelected = windowFilter === meta.id;
 
               return (
@@ -751,9 +763,17 @@ export const W1W4DailyRecordView: React.FC<W1W4DailyRecordViewProps> = ({ onSele
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className={`font-display font-bold text-sm ${meta.accentText}`}>
-                      {meta.id}
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span className={`font-display font-bold text-sm ${meta.accentText}`}>
+                        {meta.id}
+                      </span>
+                      {wGoldCount > 0 && (
+                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded border border-amber-400/70 bg-amber-500/20 text-[9.5px] font-mono-num font-bold text-amber-300">
+                          <Crown className="w-2.5 h-2.5 text-amber-400" />
+                          {wGoldCount} GOLD
+                        </span>
+                      )}
+                    </div>
                     <span className="font-mono-num text-[11px] text-slate-300">
                       <span className="text-emerald-400 font-semibold">{wActive} live</span>
                       <span className="text-slate-500"> · {wRows.length} total</span>
@@ -763,15 +783,11 @@ export const W1W4DailyRecordView: React.FC<W1W4DailyRecordViewProps> = ({ onSele
                     {meta.subtitle}
                   </div>
                   <div className="mt-2 pt-2 border-t border-slate-800/80 flex items-baseline justify-between font-mono-num">
-                    <span
-                      className={`text-sm font-semibold ${
-                        wNetPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                      }`}
-                    >
-                      {wNetPnl >= 0 ? '+' : '-'}₹{Math.abs(wNetPnl).toLocaleString('en-IN')}
+                    <span className="text-sm font-semibold text-emerald-400">
+                      +₹{Math.max(0, wPeakPnl).toLocaleString('en-IN')}
                     </span>
                     <span className="text-[10px] text-slate-400">
-                      Peak +₹{Math.max(0, wPeakPnl).toLocaleString('en-IN')}
+                      Peak Profit
                     </span>
                   </div>
                 </button>
@@ -805,19 +821,9 @@ export const W1W4DailyRecordView: React.FC<W1W4DailyRecordViewProps> = ({ onSele
                   <div className="text-base font-semibold text-sky-400">{summary.lgValid}</div>
                 </div>
                 <div className="border-l border-slate-800 pl-4">
-                  <div className="text-[10.5px] text-slate-400">Net 1-Lot Opt P&amp;L (Est.)</div>
-                  <div className="text-sm font-semibold">
-                    <span
-                      className={
-                        summary.totalEstLotPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                      }
-                    >
-                      {summary.totalEstLotPnl >= 0 ? '+' : '-'}₹
-                      {Math.abs(summary.totalEstLotPnl).toLocaleString('en-IN')}
-                    </span>
-                    <span className="text-[10.5px] font-normal text-slate-400 ml-1.5">
-                      (Peak +₹{Math.max(0, summary.totalBestLotPnl).toLocaleString('en-IN')})
-                    </span>
+                  <div className="text-[10.5px] text-slate-400">Peak 1-Lot Opt Profit (Recorded)</div>
+                  <div className="text-sm font-semibold text-emerald-400">
+                    +₹{Math.max(0, summary.totalBestLotPnl).toLocaleString('en-IN')}
                   </div>
                 </div>
               </div>
@@ -992,8 +998,8 @@ export const W1W4DailyRecordView: React.FC<W1W4DailyRecordViewProps> = ({ onSele
               {visibleWindows.map((meta) => {
                 const wRows = groupedByWindow[meta.id];
                 const wActive = wRows.filter((r) => r.active).length;
-                const wNetPnl = wRows.reduce((acc, r) => acc + (r.estLotPnlRs ?? 0), 0);
-                const wPeakPnl = wRows.reduce((acc, r) => acc + (r.bestEstLotPnlRs ?? 0), 0);
+                const wGoldCount = wRows.filter((r) => r.positionalTier === 'HIGH_PRIORITY').length;
+                const wPeakPnl = wRows.reduce((acc, r) => acc + Math.max(0, r.bestEstLotPnlRs ?? r.estLotPnlRs ?? 0), 0);
 
                 return (
                   <section
@@ -1010,23 +1016,19 @@ export const W1W4DailyRecordView: React.FC<W1W4DailyRecordViewProps> = ({ onSele
                           <span className="text-emerald-400 font-semibold">{wActive} live</span>
                           <span className="text-slate-500"> · {wRows.length} rows</span>
                         </span>
+                        {wGoldCount > 0 && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-amber-400/70 bg-amber-500/20 text-[10px] font-mono-num font-bold text-amber-300">
+                            <Crown className="w-3 h-3 text-amber-400" />
+                            {wGoldCount} GOLD
+                          </span>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-3 font-mono-num text-xs">
                         <div>
-                          <span className="text-slate-400 mr-1.5">Window P&amp;L:</span>
-                          <span
-                            className={
-                              wNetPnl >= 0
-                                ? 'text-emerald-400 font-semibold'
-                                : 'text-rose-400 font-semibold'
-                            }
-                          >
-                            {wNetPnl >= 0 ? '+' : '-'}₹
-                            {Math.abs(wNetPnl).toLocaleString('en-IN')}
-                          </span>
-                          <span className="text-[10.5px] text-slate-400 ml-1.5">
-                            (Peak +₹{Math.max(0, wPeakPnl).toLocaleString('en-IN')})
+                          <span className="text-slate-400 mr-1.5">Window Peak Profit:</span>
+                          <span className="text-emerald-400 font-semibold">
+                            +₹{Math.max(0, wPeakPnl).toLocaleString('en-IN')}
                           </span>
                         </div>
                         {windowFilter === 'ALL' ? (

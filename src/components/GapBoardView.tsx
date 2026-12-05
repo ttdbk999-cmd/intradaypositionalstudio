@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Crown,
   LayoutGrid,
   Loader2,
   Pin,
@@ -111,6 +112,10 @@ export const GapBoardView: React.FC<GapBoardViewProps> = ({
   const [positiveFromOpenOnly, setPositiveFromOpenOnly] = useState<boolean>(true);
   const [wallWindowFocus, setWallWindowFocus] = useState<'ALL' | 'W1' | 'W2' | 'W3' | 'W4'>('ALL');
   const [wallTimingMap, setWallTimingMap] = useState<Record<string, W1W4LiveTimingItem>>({});
+  const [wallTimingMeta, setWallTimingMeta] = useState<{
+    sessionDate: string | null;
+    isFallback: boolean;
+  }>({ sessionDate: null, isFallback: false });
 
   useEffect(() => {
     if (!showWallWindows) return;
@@ -122,6 +127,10 @@ export const GapBoardView: React.FC<GapBoardViewProps> = ({
         .then((res: W1W4LiveTimingResponse | null) => {
           if (alive && res?.bySymbolSide) {
             setWallTimingMap(res.bySymbolSide);
+            setWallTimingMeta({
+              sessionDate: res.sessionDate ?? res.date ?? null,
+              isFallback: Boolean(res.isLatestSessionFallback),
+            });
           }
         })
         .catch(() => {
@@ -1467,8 +1476,18 @@ export const GapBoardView: React.FC<GapBoardViewProps> = ({
               <h3 className="font-display font-semibold text-sm text-slate-100">
                 W1 · W2 · W3 · W4 Separate Window Allocation
               </h3>
+              {wallTimingMeta.sessionDate && (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-sky-700/60 bg-sky-950/40 text-[10.5px] font-mono-num text-sky-200">
+                  <Clock className="w-3 h-3 text-sky-400" />
+                  <span>
+                    {wallTimingMeta.isFallback
+                      ? `Session ${wallTimingMeta.sessionDate} IST`
+                      : `Live ${wallTimingMeta.sessionDate} IST`}
+                  </span>
+                </span>
+              )}
               <span className="text-[11px] font-mono-num text-slate-400">
-                (Click any stock for ATM Option Price Chart with Levels)
+                (Exact IST entry time per window · click stock for Option Chart)
               </span>
             </div>
             <div className="inline-flex rounded border border-slate-800 bg-[#0B1120] p-0.5 text-[11px] font-mono-num">
@@ -1529,23 +1548,39 @@ export const GapBoardView: React.FC<GapBoardViewProps> = ({
               },
             ]
               .filter((win) => wallWindowFocus === 'ALL' || wallWindowFocus === win.id)
-              .map((win) => (
+              .map((win) => {
+                const winGoldCount = win.rows.filter(
+                  (r) =>
+                    Boolean(
+                      r.positionalPriority?.isGoldHighlight ||
+                        r.positionalPriority?.tier === 'HIGH_PRIORITY'
+                    )
+                ).length;
+                return (
                 <div
                   key={win.id}
                   className={`bg-[#0B1120] border border-slate-800 border-t-2 ${win.accent} rounded p-2.5 space-y-2`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span
-                      className={`text-[11px] font-semibold uppercase tracking-wider ${win.titleColor}`}
-                    >
-                      {win.label}
-                    </span>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className={`text-[11px] font-semibold uppercase tracking-wider truncate ${win.titleColor}`}
+                      >
+                        {win.label}
+                      </span>
+                      {winGoldCount > 0 && (
+                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded border border-amber-400/70 bg-amber-500/20 text-[9.5px] font-mono-num font-bold text-amber-300 shrink-0">
+                          <Crown className="w-2.5 h-2.5 text-amber-400" />
+                          {winGoldCount} GOLD
+                        </span>
+                      )}
+                    </div>
                     <button
                       type="button"
                       onClick={() =>
                         setWallWindowFocus((cur) => (cur === win.id ? 'ALL' : win.id))
                       }
-                      className="text-[10px] font-mono-num text-slate-400 hover:text-sky-300 cursor-pointer"
+                      className="text-[10px] font-mono-num text-slate-400 hover:text-sky-300 cursor-pointer shrink-0"
                     >
                       {wallWindowFocus === win.id ? 'Show All 4' : `Focus ${win.id}`}
                     </button>
@@ -1573,6 +1608,10 @@ export const GapBoardView: React.FC<GapBoardViewProps> = ({
                           r.roomStatus === 'ROOM_AVAILABLE' &&
                           r.roomAlertStage !== 'PULLBACK_RETEST' &&
                           (r.liveRoomPoints ?? 0) >= r.minRoomRequired;
+                        const isGoldStock = Boolean(
+                          r.positionalPriority?.isGoldHighlight ||
+                            r.positionalPriority?.tier === 'HIGH_PRIORITY'
+                        );
                         const isPinned = pinnedSymbols.has(r.symbol);
                         return (
                           <div
@@ -1592,8 +1631,8 @@ export const GapBoardView: React.FC<GapBoardViewProps> = ({
                               }
                             }}
                             className={`text-left p-2 rounded border transition-colors cursor-pointer ${
-                              r.positionalPriority?.isGoldHighlight
-                                ? 'imp-gold-flash bg-[#131C2E] border-2'
+                              isGoldStock
+                                ? 'imp-gold-flash bg-amber-950/20 border-2 border-amber-400/90'
                                 : hasLevelGuyBadge
                                 ? 'bg-[#131C2E] border-slate-300/70 hover:border-white'
                                 : 'bg-[#0F172A] border-slate-800 hover:border-slate-700'
@@ -1622,9 +1661,22 @@ export const GapBoardView: React.FC<GapBoardViewProps> = ({
                                     className={`w-3 h-3 ${isPinned ? 'fill-amber-400/25' : ''}`}
                                   />
                                 </button>
-                                <span className="font-semibold text-slate-100 truncate">
+                                <span
+                                  className={`font-semibold truncate ${
+                                    isGoldStock ? 'text-amber-200' : 'text-slate-100'
+                                  }`}
+                                >
                                   {r.symbol} {r.side}
                                 </span>
+                                {isGoldStock && (
+                                  <span
+                                    title={`IMP Positional GOLD${r.positionalPriority?.rank ? ` #${r.positionalPriority.rank}` : ''}`}
+                                    className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded border border-amber-400/80 bg-amber-500/20 text-[9px] font-mono-num font-bold text-amber-300 shrink-0"
+                                  >
+                                    <Crown className="w-2.5 h-2.5 text-amber-400" />
+                                    GOLD
+                                  </span>
+                                )}
                                 {(() => {
                                   const bo = formatIntradayBreakoutTag(r);
                                   if (!bo) return null;
@@ -1688,39 +1740,170 @@ export const GapBoardView: React.FC<GapBoardViewProps> = ({
                               </div>
                               {(() => {
                                 const timing = wallTimingMap[`${r.symbol}:${r.side}`];
-                                if (!timing) return null;
-                                const cue = getEntryTimingCue(
-                                  timing.entryMinutesOfDay,
-                                  timing.totalMinutes,
-                                  timing.active
+                                const fallbackDet =
+                                  r.firstDetectedAtIst ?? r.positionalPriority?.detectedAtIst ?? null;
+                                if (!timing && !fallbackDet) return null;
+
+                                // Always anchor to the single canonical detected time per stock across all views
+                                const earliestDetIst =
+                                  r.firstDetectedAtIst ??
+                                  timing?.firstEntryIst ??
+                                  fallbackDet ??
+                                  '--:--:--';
+                                const thisWinFirstIst = earliestDetIst;
+                                const thisWinMin = timing?.minutesByWindow?.[win.id] ?? 0;
+                                const peakLotPnl = Math.max(
+                                  0,
+                                  timing?.bestEstLotPnlRs ?? timing?.estLotPnlRs ?? 0
                                 );
+                                const peakSpot = timing?.bestPrice ?? null;
+                                const entrySpot = timing?.entryPrice ?? null;
+                                const dayLowVal = timing?.dayLow ?? r.dayLow;
+                                const dayHighVal = timing?.dayHigh ?? r.dayHigh;
+                                const peakOpt = timing?.atmOptionBestEst ?? timing?.atmOptionCurrentEst ?? null;
+                                const peakOptEntry = timing?.atmOptionEntryEst ?? null;
+                                const optBottomTimeIst = timing?.optBottomTimeIst ?? earliestDetIst;
+                                const peakTimeIst = timing?.peakPriceTimeIst ?? earliestDetIst;
+
+                                const cue = timing
+                                  ? getEntryTimingCue(
+                                      timing.entryMinutesOfDay,
+                                      timing.totalMinutes,
+                                      timing.active
+                                    )
+                                  : null;
                                 const cueColor =
-                                  cue.tone === 'emerald'
+                                  cue?.tone === 'emerald'
                                     ? 'text-emerald-400'
-                                    : cue.tone === 'sky'
+                                    : cue?.tone === 'sky'
                                     ? 'text-sky-300'
-                                    : cue.tone === 'amber'
+                                    : cue?.tone === 'amber'
                                     ? 'text-amber-300'
                                     : 'text-rose-300';
+
+                                const winBadgeCls =
+                                  win.id === 'W1'
+                                    ? 'bg-sky-500/20 border-sky-400/60 text-sky-200'
+                                    : win.id === 'W2'
+                                    ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200'
+                                    : win.id === 'W3'
+                                    ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
+                                    : 'bg-violet-500/20 border-violet-400/60 text-violet-200';
+
+                                // Deduplicated ordered per-window entry pills using canonical stock detected time
+                                const windowEntries = timing
+                                  ? (['W1', 'W2', 'W3', 'W4'] as const)
+                                      .filter((wId) => Boolean(timing.windowEntryTimes?.[wId]))
+                                      .map((wId) => ({
+                                        wId,
+                                        timeIst:
+                                          earliestDetIst !== '--:--:--'
+                                            ? earliestDetIst
+                                            : timing.windowEntryTimes[wId]!,
+                                      }))
+                                  : [];
+
+                                const tooltipLines = [
+                                  `Detected: ${earliestDetIst} IST${thisWinFirstIst !== earliestDetIst ? ` (${win.id} @ ${thisWinFirstIst} IST)` : ''}`,
+                                  timing
+                                    ? `Hold in ${win.id}: ${thisWinMin.toFixed(1)}m (Total ${timing.totalMinutes.toFixed(1)}m)`
+                                    : '',
+                                  peakOpt !== null && peakOptEntry !== null
+                                    ? `ATM ${timing?.atmStrike ?? r.option.strike} ${r.side} Opt Bottom ₹${peakOptEntry.toFixed(2)} (@ ${optBottomTimeIst.slice(0, 5)}) → Peak ₹${peakOpt.toFixed(2)} (@ ${peakTimeIst.slice(0, 5)}) (+${(timing?.peakOptionPnlPct ?? 0).toFixed(1)}%) · 1-Lot Peak +₹${peakLotPnl.toLocaleString('en-IN')}`
+                                    : '',
+                                  peakSpot !== null && entrySpot !== null
+                                    ? `Spot Bottom ₹${entrySpot.toFixed(2)} → Peak ₹${peakSpot.toFixed(2)} (+${(timing?.bestMovePct ?? 0).toFixed(2)}%)`
+                                    : '',
+                                  dayLowVal > 0 && dayHighVal > 0
+                                    ? `Day Low ₹${dayLowVal.toFixed(2)} · Day High ₹${dayHighVal.toFixed(2)}`
+                                    : '',
+                                ]
+                                  .filter(Boolean)
+                                  .join(' | ');
+
                                 return (
                                   <div
-                                    className="mt-1 pt-1 border-t border-slate-800/80 flex items-center justify-between gap-1 text-[10px] font-mono-num"
-                                    title={`Since ${timing.firstWindow} entry at ${timing.firstEntryIst}: Opt ₹${timing.atmOptionEntryEst.toFixed(1)} → ₹${timing.atmOptionCurrentEst.toFixed(1)} (${timing.estLotPnlRs >= 0 ? '+' : '-'}₹${Math.abs(timing.estLotPnlRs).toLocaleString('en-IN')}). From 09:15 Open: ${r.option.hypotheticalPnlLtp >= 0 ? '+' : '-'}₹${Math.abs(r.option.hypotheticalPnlLtp).toLocaleString('en-IN')}`}
+                                    className="mt-1 pt-1 border-t border-slate-800/80 space-y-1 text-[10px] font-mono-num"
+                                    title={tooltipLines}
                                   >
-                                    <span className="inline-flex items-center gap-1 text-slate-300 truncate">
-                                      <Clock className="w-2.5 h-2.5 text-sky-400 shrink-0" />
-                                      <span>In {timing.firstEntryIst}</span>
-                                      <span className="text-slate-500">·</span>
-                                      <span className={cueColor}>{timing.totalMinutes.toFixed(1)}m</span>
-                                    </span>
-                                    <span
-                                      className={`shrink-0 font-semibold ${
-                                        timing.estLotPnlRs >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                                      }`}
-                                    >
-                                      {timing.estLotPnlRs >= 0 ? '+' : '-'}₹
-                                      {Math.abs(timing.estLotPnlRs).toLocaleString('en-IN')}
-                                    </span>
+                                    <div className="flex items-center justify-between gap-1">
+                                      <span className="inline-flex items-center gap-1 text-slate-200 truncate">
+                                        <Clock className="w-2.5 h-2.5 text-sky-400 shrink-0" />
+                                        <span className={`font-bold ${win.titleColor}`}>
+                                          {win.id}
+                                        </span>
+                                        <span className="font-semibold text-white">
+                                          {earliestDetIst}
+                                        </span>
+                                        {timing && timing.totalMinutes > 0 && (
+                                          <>
+                                            <span className="text-slate-600">·</span>
+                                            <span className={cueColor}>
+                                              {thisWinMin > 0
+                                                ? `${thisWinMin.toFixed(0)}m`
+                                                : `${timing.totalMinutes.toFixed(0)}m`}
+                                            </span>
+                                          </>
+                                        )}
+                                      </span>
+                                      {timing && (
+                                        <span className="shrink-0 font-semibold text-emerald-400">
+                                          Pk +₹{peakLotPnl.toLocaleString('en-IN')}
+                                        </span>
+                                      )}
+                                    </div>
+                                    {timing && peakOpt !== null && peakOptEntry !== null && (
+                                      <div className="flex items-center justify-between gap-1 text-[9.5px] text-slate-300">
+                                        <span className="truncate">
+                                          Opt{' '}
+                                          <span className="text-rose-300">
+                                            ₹{peakOptEntry.toFixed(2)}
+                                          </span>
+                                          →
+                                          <span className="text-emerald-300 font-semibold">
+                                            ₹{peakOpt.toFixed(2)}
+                                          </span>
+                                          {timing.peakOptionPnlPct !== undefined && timing.peakOptionPnlPct > 0
+                                            ? ` (+${timing.peakOptionPnlPct.toFixed(0)}%)`
+                                            : ''}
+                                        </span>
+                                        <span className="shrink-0 text-sky-300/90">
+                                          {optBottomTimeIst.slice(0, 5)}→{peakTimeIst.slice(0, 5)}
+                                        </span>
+                                      </div>
+                                    )}
+                                    {dayLowVal > 0 && dayHighVal > 0 && (
+                                      <div className="flex items-center justify-between gap-1 text-[9px] text-slate-400">
+                                        <span>
+                                          Spot L <span className="text-rose-300/90">₹{dayLowVal.toFixed(1)}</span>
+                                          {' · '}
+                                          H <span className="text-emerald-300/90">₹{dayHighVal.toFixed(1)}</span>
+                                        </span>
+                                        <span className="text-slate-500">
+                                          LTP ₹{r.ltp.toFixed(1)}
+                                        </span>
+                                      </div>
+                                    )}
+                                    {windowEntries.length > 1 && (
+                                      <div className="flex flex-wrap items-center gap-1 text-[9px] leading-tight">
+                                        {windowEntries.map((item, idx) => (
+                                          <React.Fragment key={`${r.symbol}-${item.wId}`}>
+                                            {idx > 0 && (
+                                              <span className="text-slate-600">→</span>
+                                            )}
+                                            <span
+                                              className={`px-1 py-0.2 rounded border ${
+                                                item.wId === win.id
+                                                  ? winBadgeCls
+                                                  : 'bg-slate-900/90 border-slate-800 text-slate-400'
+                                              }`}
+                                            >
+                                              {item.wId} {item.timeIst.slice(0, 5)}
+                                            </span>
+                                          </React.Fragment>
+                                        ))}
+                                      </div>
+                                    )}
                                   </div>
                                 );
                               })()}
@@ -1730,7 +1913,8 @@ export const GapBoardView: React.FC<GapBoardViewProps> = ({
                     )}
                   </div>
                 </div>
-              ))}
+                );
+              })}
           </div>
         </div>
       )}

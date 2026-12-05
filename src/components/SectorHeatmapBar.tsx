@@ -1,22 +1,30 @@
-import React, { useState } from 'react';
-import { Activity, ChevronDown, ChevronUp, X } from 'lucide-react';
-import type { SectorIndexSummary, StockAnalyticsRow } from '../types/market.js';
+import React, { useMemo, useState } from 'react';
+import { Activity, ChevronDown, ChevronUp, Clock, Crown, X } from 'lucide-react';
+import type {
+  SectorIndexSummary,
+  SectorRankChangeEvent,
+  StockAnalyticsRow,
+} from '../types/market.js';
 import { SectorMomentum } from './SectorMomentum.js';
 import { useStockHover } from './StockHoverChart.js';
 import { getStockFlashSignal } from '../utils/stockFlashSignal.js';
 
 interface SectorHeatmapBarProps {
   sectors: SectorIndexSummary[];
+  sectorRotationLog?: SectorRankChangeEvent[];
+  allStocks: StockAnalyticsRow[];
   selectedSector: string;
   selectedSectorStocks: StockAnalyticsRow[];
   onSelectSector: (sector: string) => void;
   onSelectStock: (symbol: string) => void;
 }
 
-const SECTOR_MOMENTUM_OPEN_KEY = 'fno_sector_momentum_open_v1';
+const SECTOR_MOMENTUM_OPEN_KEY = 'fno_sector_momentum_open_v2';
 
 export const SectorHeatmapBar: React.FC<SectorHeatmapBarProps> = ({
   sectors,
+  sectorRotationLog = [],
+  allStocks,
   selectedSector,
   selectedSectorStocks,
   onSelectSector,
@@ -24,9 +32,10 @@ export const SectorHeatmapBar: React.FC<SectorHeatmapBarProps> = ({
 }) => {
   const [showMomentum, setShowMomentumState] = useState<boolean>(() => {
     try {
-      return localStorage.getItem(SECTOR_MOMENTUM_OPEN_KEY) === 'true';
+      const saved = localStorage.getItem(SECTOR_MOMENTUM_OPEN_KEY);
+      return saved === null ? true : saved === 'true';
     } catch {
-      return false;
+      return true;
     }
   });
   const setShowMomentum = (updater: (v: boolean) => boolean) => {
@@ -42,16 +51,107 @@ export const SectorHeatmapBar: React.FC<SectorHeatmapBarProps> = ({
   };
   const { getHoverProps, dismissHover } = useStockHover();
 
-  const activeVolCount = sectors.filter(
-    (s) =>
-      s.volatilityRegime === 'EARLY_EXPANSION' ||
-      s.volatilityRegime === 'BREAKOUT_EXPANSION'
-  ).length;
+  const { ceSectors, peSectors } = useMemo(() => {
+    const ce = sectors
+      .filter((s) => (s.momentumSide ?? (s.pctChange >= 0 ? 'CE' : 'PE')) === 'CE')
+      .sort((a, b) => (a.ceRank ?? 999) - (b.ceRank ?? 999));
+    const pe = sectors
+      .filter((s) => (s.momentumSide ?? (s.pctChange >= 0 ? 'CE' : 'PE')) === 'PE')
+      .sort((a, b) => (a.peRank ?? 999) - (b.peRank ?? 999));
+    return { ceSectors: ce, peSectors: pe };
+  }, [sectors]);
 
   const activeSectorSummary =
     selectedSector === 'ALL'
       ? null
       : sectors.find((s) => s.indexName === selectedSector || s.sector === selectedSector) ?? null;
+
+  const selectedCeStocks = useMemo(
+    () =>
+      selectedSectorStocks
+        .filter((st) => st.liveChangePct >= 0)
+        .sort((a, b) => b.liveChangePct - a.liveChangePct),
+    [selectedSectorStocks]
+  );
+  const selectedPeStocks = useMemo(
+    () =>
+      selectedSectorStocks
+        .filter((st) => st.liveChangePct < 0)
+        .sort((a, b) => a.liveChangePct - b.liveChangePct),
+    [selectedSectorStocks]
+  );
+
+  const renderTopChip = (sec: SectorIndexSummary, side: 'CE' | 'PE', rankNum: number) => {
+    const active = selectedSector === sec.indexName || selectedSector === sec.sector;
+    const isCe = side === 'CE';
+    const rDelta = sec.rankDelta ?? 0;
+    const rank1TimeShort = sec.becameRank1AtIst ? sec.becameRank1AtIst.slice(0, 5) : null;
+    const dethronedShort = sec.dethronedSector ? sec.dethronedSector.replace('NIFTY ', '') : null;
+
+    const tooltipParts = [
+      `${side} Sector ${rankNum}: ${sec.indexName} (${sec.stockCount} F&O stocks)`,
+      `Day ${sec.pctChange >= 0 ? '+' : ''}${sec.pctChange.toFixed(2)}% · 15m ${(sec.recentMove15mPct ?? 0) >= 0 ? '+' : ''}${(sec.recentMove15mPct ?? 0).toFixed(2)}%`,
+      `CE ${sec.ceStockCount ?? 0} / PE ${sec.peStockCount ?? 0} · Avg RVOL ${sec.avgRvolTm20.toFixed(1)}x`,
+    ];
+    if (rankNum === 1 && sec.becameRank1AtIst) {
+      tooltipParts.push(
+        `${sec.isFreshRank1 ? 'FRESH #1' : '#1'} since ${sec.becameRank1AtIst} IST${dethronedShort ? ` (took over from ${dethronedShort})` : ' (from open)'}`
+      );
+    }
+    const tooltip = tooltipParts.join(' | ');
+
+    return (
+      <button
+        key={`${side}-${sec.indexName}`}
+        type="button"
+        title={tooltip}
+        onClick={() => onSelectSector(active ? 'ALL' : sec.indexName)}
+        className={`px-2.5 py-1 rounded text-xs whitespace-nowrap shrink-0 border transition-colors flex items-center gap-1.5 cursor-pointer ${
+          active
+            ? 'bg-slate-800 border-sky-400 text-white'
+            : isCe
+            ? 'bg-emerald-950/25 border-emerald-800/60 text-slate-100 hover:border-emerald-500/80'
+            : 'bg-rose-950/25 border-rose-800/60 text-slate-100 hover:border-rose-500/80'
+        }`}
+      >
+        <span
+          className={`font-mono-num text-[10px] font-bold ${
+            isCe ? 'text-emerald-300' : 'text-rose-300'
+          }`}
+        >
+          S{rankNum}
+        </span>
+        <span className="font-medium text-slate-200">
+          {sec.indexName.replace('NIFTY ', '')}
+        </span>
+        <span
+          className={`font-mono-num font-semibold ${
+            sec.pctChange >= 0 ? 'text-emerald-400' : 'text-rose-400'
+          }`}
+        >
+          {sec.pctChange >= 0 ? '+' : ''}
+          {sec.pctChange.toFixed(2)}%
+        </span>
+        {rankNum === 1 && rank1TimeShort && (
+          <span
+            className={`inline-flex items-center gap-0.5 px-1 py-0.2 rounded font-mono-num text-[9.5px] font-semibold border ${
+              sec.isFreshRank1
+                ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
+                : 'bg-slate-900/80 border-slate-700 text-slate-300'
+            }`}
+          >
+            <Clock className="w-2.5 h-2.5 shrink-0" />
+            <span>{sec.isFreshRank1 ? `FRESH ${rank1TimeShort}` : rank1TimeShort}</span>
+          </span>
+        )}
+        {rDelta > 0 && (
+          <span className="text-[10px] font-mono-num text-amber-300 font-bold">
+            ↑{rDelta}
+          </span>
+        )}
+      </button>
+    );
+  };
 
   return (
     <div className="border-b border-slate-800 bg-[#0F172A]/70 shrink-0">
@@ -80,11 +180,12 @@ export const SectorHeatmapBar: React.FC<SectorHeatmapBarProps> = ({
         >
           <Activity className="w-3.5 h-3.5 shrink-0" />
           <span>Sector Momentum</span>
-          {activeVolCount > 0 && (
-            <span className="font-mono-num text-[11px] text-amber-300 border-l border-slate-700 pl-1.5">
-              {activeVolCount}
-            </span>
-          )}
+          <span className="font-mono-num text-[10.5px] text-emerald-300 border-l border-slate-700 pl-1.5">
+            {ceSectors.length} CE
+          </span>
+          <span className="font-mono-num text-[10.5px] text-rose-300">
+            / {peSectors.length} PE
+          </span>
           {showMomentum ? (
             <ChevronUp className="w-3 h-3 shrink-0 opacity-75" />
           ) : (
@@ -92,96 +193,26 @@ export const SectorHeatmapBar: React.FC<SectorHeatmapBarProps> = ({
           )}
         </button>
 
-        {sectors.map((sec) => {
-          const active = selectedSector === sec.indexName || selectedSector === sec.sector;
-          const pos = sec.pctChange >= 0;
-          const isRotation = sec.ignitionStage === 'ROTATION_SURGE';
-          const isEarlyIgnition = sec.ignitionStage === 'EARLY_IGNITION';
-          const isHot = isRotation || isEarlyIgnition;
-          const volRatio = sec.volatilityRatio ?? 0;
-          const isVolExpanding =
-            sec.volatilityRegime === 'EARLY_EXPANSION' ||
-            sec.volatilityRegime === 'BREAKOUT_EXPANSION';
+        {/* CE Sectors Group */}
+        <span className="text-[10px] font-mono-num font-bold text-emerald-400 uppercase px-1.5 py-0.5 rounded bg-emerald-950/50 border border-emerald-800/60 whitespace-nowrap shrink-0">
+          ▲ CE
+        </span>
+        {ceSectors.map((sec, idx) => renderTopChip(sec, 'CE', sec.ceRank ?? idx + 1))}
 
-          const tooltip = [
-            `${sec.indexName} (${sec.stockCount} F&O stocks) · Gap ${sec.avgGapPct >= 0 ? '+' : ''}${sec.avgGapPct.toFixed(1)}% → ${pos ? '+' : ''}${sec.pctChange.toFixed(2)}% (Intraday ${sec.postOpenMovePct >= 0 ? '+' : ''}${sec.postOpenMovePct.toFixed(2)}%)`,
-            `Vol ${(sec.currentVolatilityPct ?? 0).toFixed(2)}% vs ${(sec.historicalAvgVolatilityPct ?? 0).toFixed(2)}% 14D Avg (${volRatio.toFixed(2)}x)`,
-            `Breadth ${sec.breadthPct}% · Avg RVOL ${sec.avgRvolTm20.toFixed(1)}x · ${sec.rvolSurgeCount} surging`,
-            sec.leaderSymbols.length > 0 ? `Leaders: ${sec.leaderSymbols.join(', ')}` : '',
-          ]
-            .filter(Boolean)
-            .join(' | ');
+        {/* Strict Divider Between CE and PE */}
+        <span className="h-4 w-px bg-slate-700 shrink-0 mx-0.5" aria-hidden="true" />
 
-          return (
-            <button
-              key={sec.indexName}
-              type="button"
-              title={tooltip}
-              onClick={() => onSelectSector(active ? 'ALL' : sec.indexName)}
-              className={`px-2.5 py-1 rounded text-xs whitespace-nowrap shrink-0 border transition-colors flex items-center gap-2 cursor-pointer ${
-                active
-                  ? 'bg-slate-800 border-sky-500/70 text-white'
-                  : isRotation
-                  ? pos
-                    ? 'bg-emerald-950/30 border-emerald-700/70 text-slate-100 hover:border-emerald-500/80'
-                    : 'bg-rose-950/30 border-rose-700/70 text-slate-100 hover:border-rose-500/80'
-                  : isEarlyIgnition
-                  ? 'bg-amber-950/25 border-amber-600/60 text-slate-100 hover:border-amber-500/80'
-                  : 'bg-[#0B1120] border-slate-800/90 text-slate-300 hover:border-slate-700'
-              }`}
-            >
-              <span className="font-medium text-slate-200">
-                #{sec.risingRank} {sec.indexName.replace('NIFTY ', '')}
-              </span>
-              <span
-                className={`font-mono-num font-semibold ${
-                  pos ? 'text-emerald-400' : 'text-rose-400'
-                }`}
-              >
-                {pos ? '+' : ''}
-                {sec.pctChange.toFixed(2)}%
-              </span>
-              {isVolExpanding && (
-                <span
-                  className={`text-[10px] font-mono-num border-l border-slate-700 pl-1.5 ${
-                    sec.volatilityRegime === 'EARLY_EXPANSION'
-                      ? 'text-amber-300'
-                      : pos
-                      ? 'text-emerald-300'
-                      : 'text-rose-300'
-                  }`}
-                >
-                  {volRatio.toFixed(1)}x Vol
-                </span>
-              )}
-              {isHot && (
-                <span
-                  className={`text-[10px] font-mono-num font-semibold border-l border-slate-700 pl-1.5 ${
-                    isRotation
-                      ? pos
-                        ? 'text-emerald-300'
-                        : 'text-rose-300'
-                      : 'text-amber-300'
-                  }`}
-                >
-                  {isRotation ? 'ROTATE' : 'IGNITE'} {sec.breadthPct}%
-                </span>
-              )}
-              {sec.confirmedDirection && (
-                <span className="text-[10px] font-mono-num text-amber-300 border-l border-slate-700 pl-1.5">
-                  {sec.confirmedDirection}×
-                  {sec.confirmedDirection === 'CE' ? sec.ceWatchCount : sec.peWatchCount}
-                </span>
-              )}
-            </button>
-          );
-        })}
+        {/* PE Sectors Group */}
+        <span className="text-[10px] font-mono-num font-bold text-rose-400 uppercase px-1.5 py-0.5 rounded bg-rose-950/50 border border-rose-800/60 whitespace-nowrap shrink-0">
+          ▼ PE
+        </span>
+        {peSectors.map((sec, idx) => renderTopChip(sec, 'PE', sec.peRank ?? idx + 1))}
       </div>
 
-      {/* Selected Sector Constituent Stocks Strip (always shows every member stock on sector click) */}
-      {selectedSector !== 'ALL' && (
-        <div className="px-4 py-2 border-t border-slate-800/90 bg-[#0B1120] flex items-center gap-2.5 overflow-x-auto">
-          <div className="flex items-center gap-2 text-xs whitespace-nowrap shrink-0 pr-2 border-r border-slate-800">
+      {/* Selected Sector Constituent Stocks Strip (when Sector Momentum panel is collapsed, shows all sector stocks separated by CE & PE) */}
+      {selectedSector !== 'ALL' && !showMomentum && (
+        <div className="px-4 py-2 border-t border-slate-800/90 bg-[#0B1120] space-y-1.5">
+          <div className="flex items-center gap-2 text-xs">
             <span className="font-semibold text-sky-300">
               {activeSectorSummary?.indexName ?? selectedSector}
             </span>
@@ -196,64 +227,146 @@ export const SectorHeatmapBar: React.FC<SectorHeatmapBarProps> = ({
               </span>
             )}
             <span className="font-mono-num text-[11px] text-slate-400">
-              · {selectedSectorStocks.length} stocks
+              · {selectedSectorStocks.length} stocks ({selectedCeStocks.length} CE / {selectedPeStocks.length} PE)
             </span>
             <button
               type="button"
               onClick={() => onSelectSector('ALL')}
               title="Clear sector filter"
-              className="ml-1 p-0.5 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+              className="ml-auto p-0.5 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
 
-          {selectedSectorStocks.length === 0 ? (
-            <span className="text-xs text-slate-400">
-              No F&amp;O constituents found in this sector.
-            </span>
-          ) : (
-            <div className="flex items-center gap-1.5">
-              {selectedSectorStocks.map((st) => {
-                const up = st.liveChangePct >= 0;
+          {selectedCeStocks.length > 0 && (
+            <div className="flex items-center gap-1.5 overflow-x-auto">
+              <span className="text-[10px] font-mono-num font-bold text-emerald-400 shrink-0 pr-1">
+                ▲ CE:
+              </span>
+              {selectedCeStocks.map((st) => {
                 const flash = getStockFlashSignal(st);
+                const isGoldStock = Boolean(
+                  st.positionalPriority?.isGoldHighlight ||
+                    st.positionalPriority?.tier === 'HIGH_PRIORITY'
+                );
                 return (
                   <button
                     key={st.symbol}
                     type="button"
-                    title={flash.tooltip || undefined}
                     {...getHoverProps(st.symbol)}
                     onClick={() => {
                       dismissHover();
                       onSelectStock(st.symbol);
                     }}
-                    className={`px-2.5 py-1 rounded border transition-colors text-xs font-mono-num whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer ${
-                      flash.tier !== 'NONE'
-                        ? `${flash.borderClass} ${flash.rowClass}`
-                        : 'border-slate-800 bg-[#0F172A] hover:border-sky-500/70 hover:bg-[#131C2E]'
+                    className={`px-2 py-0.5 rounded text-xs font-mono-num whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer ${
+                      isGoldStock
+                        ? 'imp-gold-flash border-2 border-amber-400/90 bg-amber-950/35 hover:border-amber-300'
+                        : flash.tier !== 'NONE'
+                        ? `border ${flash.borderClass} ${flash.rowClass}`
+                        : 'border border-emerald-900/60 bg-emerald-950/20 hover:border-emerald-500/70'
                     }`}
                   >
-                    {flash.tier !== 'NONE' && (
-                      <span className="relative flex h-2 w-2 shrink-0">
-                        <span
-                          className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-85 ${flash.pingClass}`}
-                        />
-                        <span
-                          className={`relative inline-flex rounded-full h-2 w-2 ${flash.dotClass}`}
-                        />
-                      </span>
-                    )}
-                    <span className={`font-semibold ${flash.symbolClass}`}>
+                    <span
+                      className={`font-semibold ${
+                        isGoldStock ? 'text-amber-200' : 'text-slate-100'
+                      }`}
+                    >
                       {st.symbol}
                     </span>
-                    <span className={st.side === 'CE' ? 'text-emerald-400 text-[10px]' : 'text-rose-400 text-[10px]'}>
-                      {st.side}
+                    {isGoldStock && (
+                      <span className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded border border-amber-400/80 bg-amber-500/20 text-[9px] font-bold text-amber-300">
+                        <Crown className="w-2.5 h-2.5 text-amber-400" />
+                        GOLD
+                      </span>
+                    )}
+                    <span className={isGoldStock ? 'text-amber-100' : 'text-slate-300'}>
+                      ₹{st.ltp.toFixed(1)}
                     </span>
-                    <span className="text-slate-300">₹{st.ltp.toFixed(1)}</span>
-                    <span className={up ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
-                      {up ? '+' : ''}
+                    <span
+                      className={
+                        isGoldStock
+                          ? 'text-amber-300 font-bold'
+                          : 'text-emerald-400 font-semibold'
+                      }
+                    >
+                      +{st.liveChangePct.toFixed(2)}%
+                    </span>
+                    {st.firstDetectedAtIst && (
+                      <span
+                        title={`Detected at ${st.firstDetectedAtIst} IST`}
+                        className="text-[10px] text-sky-300/90"
+                      >
+                        {st.firstDetectedAtIst.slice(0, 5)}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {selectedPeStocks.length > 0 && (
+            <div className="flex items-center gap-1.5 overflow-x-auto">
+              <span className="text-[10px] font-mono-num font-bold text-rose-400 shrink-0 pr-1">
+                ▼ PE:
+              </span>
+              {selectedPeStocks.map((st) => {
+                const flash = getStockFlashSignal(st);
+                const isGoldStock = Boolean(
+                  st.positionalPriority?.isGoldHighlight ||
+                    st.positionalPriority?.tier === 'HIGH_PRIORITY'
+                );
+                return (
+                  <button
+                    key={st.symbol}
+                    type="button"
+                    {...getHoverProps(st.symbol)}
+                    onClick={() => {
+                      dismissHover();
+                      onSelectStock(st.symbol);
+                    }}
+                    className={`px-2 py-0.5 rounded text-xs font-mono-num whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer ${
+                      isGoldStock
+                        ? 'imp-gold-flash border-2 border-amber-400/90 bg-amber-950/35 hover:border-amber-300'
+                        : flash.tier !== 'NONE'
+                        ? `border ${flash.borderClass} ${flash.rowClass}`
+                        : 'border border-rose-900/60 bg-rose-950/20 hover:border-rose-500/70'
+                    }`}
+                  >
+                    <span
+                      className={`font-semibold ${
+                        isGoldStock ? 'text-amber-200' : 'text-slate-100'
+                      }`}
+                    >
+                      {st.symbol}
+                    </span>
+                    {isGoldStock && (
+                      <span className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded border border-amber-400/80 bg-amber-500/20 text-[9px] font-bold text-amber-300">
+                        <Crown className="w-2.5 h-2.5 text-amber-400" />
+                        GOLD
+                      </span>
+                    )}
+                    <span className={isGoldStock ? 'text-amber-100' : 'text-slate-300'}>
+                      ₹{st.ltp.toFixed(1)}
+                    </span>
+                    <span
+                      className={
+                        isGoldStock
+                          ? 'text-amber-300 font-bold'
+                          : 'text-rose-400 font-semibold'
+                      }
+                    >
                       {st.liveChangePct.toFixed(2)}%
                     </span>
+                    {st.firstDetectedAtIst && (
+                      <span
+                        title={`Detected at ${st.firstDetectedAtIst} IST`}
+                        className="text-[10px] text-sky-300/90"
+                      >
+                        {st.firstDetectedAtIst.slice(0, 5)}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -265,11 +378,13 @@ export const SectorHeatmapBar: React.FC<SectorHeatmapBarProps> = ({
       {showMomentum && sectors.length > 0 && (
         <SectorMomentum
           sectors={sectors}
+          sectorRotationLog={sectorRotationLog}
+          allStocks={allStocks}
           selectedSector={selectedSector}
           onSelectSector={onSelectSector}
+          onSelectStock={onSelectStock}
         />
       )}
     </div>
   );
 };
-

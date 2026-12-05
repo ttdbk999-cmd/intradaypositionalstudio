@@ -10,6 +10,7 @@ import {
 import { angelOneBroker } from './src/engine/angelOneBroker.js';
 import { marketEngine } from './src/engine/marketEngine.js';
 import { w1w4Recorder } from './src/engine/w1w4Recorder.js';
+import { weeklyArchiveRecorder } from './src/engine/weeklyArchiveRecorder.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -160,9 +161,14 @@ async function startServer() {
 
   // Optional live NSE (.NS) quote sync
   app.post('/api/universe/sync-nse', async (_req, res) => {
-    const result = await marketEngine.syncLiveNseBatchQuotes(true);
+    const pushSnap = (s: ReturnType<typeof marketEngine.getSnapshot>) => {
+      w1w4Recorder.recordSnapshot(s);
+      weeklyArchiveRecorder.recordSnapshot(s);
+      broadcastSnapshot(s);
+    };
+    const result = await marketEngine.syncLiveNseBatchQuotes(true, pushSnap);
     const snap = marketEngine.getSnapshot();
-    broadcastSnapshot(snap);
+    pushSnap(snap);
     res.json({ ...result, snapshot: snap });
   });
 
@@ -235,6 +241,119 @@ async function startServer() {
     }
   });
 
+  // Pre-Breakout Swing Coil Watchlist (4/4 READY + 3/4 Pullback Coils, CE & PE, Live Triggers & 120-Session Funnel)
+  app.get('/api/market/swing-coil', (_req, res) => {
+    try {
+      res.json(marketEngine.getSwingCoilWatchlist());
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to compute swing coil watchlist',
+      });
+    }
+  });
+
+  app.get('/api/market/swing-coil/export', (req, res) => {
+    try {
+      const rawScope = typeof req.query.scope === 'string' ? req.query.scope : 'today';
+      const scope: 'today' | 'tomorrow' = rawScope === 'tomorrow' ? 'tomorrow' : 'today';
+      const { filename, csv } = marketEngine.exportSwingCoilCsv(scope);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.send(csv);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to export swing coil CSV',
+      });
+    }
+  });
+
+  // Multi-Horizon Real Breakout Days & 52-Week High/Low Proximity Workspace (full 2Y daily bars)
+  app.get('/api/market/breakout-horizons', (_req, res) => {
+    try {
+      res.json(marketEngine.getBreakoutHorizonWorkspace());
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to compute breakout horizons',
+      });
+    }
+  });
+
+  app.get('/api/market/breakout-horizons/csv', (_req, res) => {
+    try {
+      const { filename, csv } = marketEngine.exportBreakoutHorizonCsv();
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.send(csv);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to export breakout horizons CSV',
+      });
+    }
+  });
+
+  // Standalone 3VOL (Three Volume Indicators | Clean): Time RVOL + Classic veryfid RVOL + Flux SuperTrend KDE
+  const parseThreeVolQuery = (q: Record<string, unknown>) => {
+    const rawTf = typeof q.tf === 'string' ? q.tf : '15m';
+    const timeframe: '5m' | '15m' | '1h' | '1D' =
+      rawTf === '5m' || rawTf === '15m' || rawTf === '1h' || rawTf === '1D' ? rawTf : '15m';
+    const timeMode: 'Cumulative' | 'Regular' = q.timeMode === 'Regular' ? 'Regular' : 'Cumulative';
+    const timeLength = Math.max(1, Math.min(30, Number(q.timeLength ?? 10) || 10));
+    const avgLength = Math.max(5, Math.min(100, Number(q.avgLength ?? 30) || 30));
+    const kdeThresholdPct = Math.max(0, Math.min(100, Number(q.kdeThreshold ?? 70) || 70));
+    const thresholdEnabled = q.thresholdEnabled === '1' || q.thresholdEnabled === 'true';
+    const adjustRealtime = q.adjustRealtime !== '0' && q.adjustRealtime !== 'false';
+    return {
+      timeframe,
+      timeMode,
+      timeLength,
+      avgLength,
+      kdeThresholdPct,
+      thresholdEnabled,
+      adjustRealtime,
+    };
+  };
+
+  app.get('/api/market/three-vol', (req, res) => {
+    try {
+      const cfg = parseThreeVolQuery(req.query as Record<string, unknown>);
+      res.json(marketEngine.getThreeVolScan(cfg));
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to compute 3VOL scan',
+      });
+    }
+  });
+
+  app.get('/api/market/three-vol/series/:symbol', (req, res) => {
+    try {
+      const cfg = parseThreeVolQuery(req.query as Record<string, unknown>);
+      const result = marketEngine.getThreeVolSeries(req.params.symbol, cfg);
+      if (!result) {
+        res.status(404).json({ error: `Symbol ${req.params.symbol} not found` });
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to compute 3VOL series',
+      });
+    }
+  });
+
+  app.get('/api/market/three-vol/export', (req, res) => {
+    try {
+      const cfg = parseThreeVolQuery(req.query as Record<string, unknown>);
+      const { filename, csv } = marketEngine.exportThreeVolCsv(cfg);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.send(csv);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to export 3VOL CSV',
+      });
+    }
+  });
+
   // W1–W4 Daily Record endpoints (persisted per day to disk, survives restarts, Excel CSV & HTML Daily Report)
   app.get('/api/w1w4-records/days', (_req, res) => {
     res.json(w1w4Recorder.getDaysList(marketEngine.getSnapshot()));
@@ -288,6 +407,38 @@ async function startServer() {
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.send(csv);
+  });
+
+  // 5-Day Weekly Rolling Archive & 1-Click Complete Download (W1-W4 + IMP GOLD + Positional + Candles 6/7/8 + Alerts)
+  app.get('/api/archives/weekly-catalog', (_req, res) => {
+    res.json(weeklyArchiveRecorder.getWeeklyCatalog());
+  });
+
+  app.get('/api/archives/timeline', (req, res) => {
+    const mode = typeof req.query.mode === 'string' ? req.query.mode : 'all';
+    const date = typeof req.query.date === 'string' ? req.query.date : undefined;
+    const weekStart = typeof req.query.weekStart === 'string' ? req.query.weekStart : undefined;
+    res.json(weeklyArchiveRecorder.getTimelineResponse({ mode, date, weekStart }));
+  });
+
+  app.get('/api/archives/download-csv', (req, res) => {
+    const mode = typeof req.query.mode === 'string' ? req.query.mode : 'all';
+    const date = typeof req.query.date === 'string' ? req.query.date : undefined;
+    const weekStart = typeof req.query.weekStart === 'string' ? req.query.weekStart : undefined;
+    const { filename, csv } = weeklyArchiveRecorder.exportMasterCsv({ mode, date, weekStart });
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(csv);
+  });
+
+  app.get('/api/archives/download-json', (req, res) => {
+    const mode = typeof req.query.mode === 'string' ? req.query.mode : 'all';
+    const date = typeof req.query.date === 'string' ? req.query.date : undefined;
+    const weekStart = typeof req.query.weekStart === 'string' ? req.query.weekStart : undefined;
+    const { filename, payload } = weeklyArchiveRecorder.exportMasterJson({ mode, date, weekStart });
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(JSON.stringify(payload, null, 2));
   });
 
   // Angel One SmartAPI — Server-side 1-Click ATM Strike Option Execution (credentials strictly in process.env)
@@ -481,44 +632,45 @@ async function startServer() {
     void angelOneBroker.ensureScripMasterLoaded(false).catch(() => {});
     void angelOneBroker.detectServerPublicIp().catch(() => {});
 
+    const publishSnapshot = (snap: ReturnType<typeof marketEngine.getSnapshot>) => {
+      w1w4Recorder.recordSnapshot(snap);
+      weeklyArchiveRecorder.recordSnapshot(snap);
+      broadcastSnapshot(snap);
+    };
+
     // Start live NSE sync after HTTP port 3000 is open and Vite middleware is initialized
     void viteReady
       .catch((err) => {
         console.error('[VITE INIT] Failed to initialize Vite middleware:', err);
       })
-      .then(() => marketEngine.syncLiveNseBatchQuotes(true))
+      .then(() => marketEngine.syncLiveNseBatchQuotes(true, publishSnapshot))
       .then((res) => {
         console.log(`[NSE SYNC] ${res.note}`);
-        const snap = marketEngine.getSnapshot();
-        w1w4Recorder.recordSnapshot(snap);
-        broadcastSnapshot(snap);
+        publishSnapshot(marketEngine.getSnapshot());
       })
       .catch((err) => {
         console.error('[NSE SYNC] Initial sync failed:', err);
       });
 
-    // Periodic live NSE refresh every 20 seconds
+    // Periodic live NSE refresh every 8 seconds (fast sliding-pool quote sync + async mover 1m bars)
     setInterval(() => {
       if (!marketEngine.getIsLiveRunning()) return;
       void marketEngine
-        .syncLiveNseBatchQuotes(false)
+        .syncLiveNseBatchQuotes(false, publishSnapshot)
         .then(() => {
-          const snap = marketEngine.getSnapshot();
-          w1w4Recorder.recordSnapshot(snap);
-          broadcastSnapshot(snap);
+          publishSnapshot(marketEngine.getSnapshot());
         })
         .catch((err) => {
           console.error('[NSE SYNC] Periodic sync failed:', err);
         });
-    }, 20000);
+    }, 8000);
 
     // Periodic UI tick heartbeat every 3 seconds
     setInterval(() => {
       if (!marketEngine.getIsLiveRunning()) return;
       try {
         const snap = marketEngine.stepTick();
-        w1w4Recorder.recordSnapshot(snap);
-        broadcastSnapshot(snap);
+        publishSnapshot(snap);
       } catch (err) {
         console.error('[TICK] Heartbeat error:', err);
       }

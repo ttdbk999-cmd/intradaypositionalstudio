@@ -1,12 +1,16 @@
-import { Download, Pause, Play, Plus, RefreshCw, Search, Zap } from 'lucide-react';
+import { Archive, Download, Pause, Play, Plus, RefreshCw, Search, Zap } from 'lucide-react';
 import React from 'react';
 import { useAngelOneOrder } from './AngelOneOrderContext.js';
 
 export type WorkspaceTab =
   | 'gapboard'
   | 'imp_positional'
+  | 'breakout_days'
+  | 'swing_coil'
+  | 'three_vol'
   | 'candles_678'
   | 'w1w4_record'
+  | 'sessions_5d'
   | 'positional'
   | 'suggestions'
   | 'universe'
@@ -31,13 +35,18 @@ interface TopBarProps {
   isSyncingNse: boolean;
   onOpenAddModal: () => void;
   onExportCsv: () => void;
+  onDownloadArchiveCsv?: () => void;
 }
 
 const TAB_LABELS: Record<WorkspaceTab, string> = {
   gapboard: 'Gap Board & Level Guy',
   imp_positional: 'IMP Positional — ZGL Priority (Option Charts Only)',
+  breakout_days: 'Breakout Days & 52W High / Low Scanner (2Y History)',
+  swing_coil: 'Pre-Breakout Swing Coils (4/4 READY & 3/4 VCP)',
+  three_vol: 'Three Volume Indicators | Clean (3VOL)',
   candles_678: 'Candles 6/8 · 7/8 · 8/8 Momentum (Option Charts Only)',
   w1w4_record: 'W1–W4 Daily Record',
+  sessions_5d: 'Last 5 Sessions — Each Day Separate Archive',
   positional: 'Positional Breakouts (5D OI & Deliv%)',
   suggestions: 'Best Results & Strategy Suggestions',
   universe: '210+ F&O Stock Universe',
@@ -63,6 +72,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   isSyncingNse,
   onOpenAddModal,
   onExportCsv,
+  onDownloadArchiveCsv,
 }) => {
   const { status: angelStatus, settings: angelSettings, openDrawer: openAngelDrawer } =
     useAngelOneOrder();
@@ -162,6 +172,17 @@ export const TopBar: React.FC<TopBarProps> = ({
             {angelSettings.dryRun ? ' DRY' : ''}
           </span>
         </button>
+        {onDownloadArchiveCsv && (
+          <button
+            type="button"
+            onClick={onDownloadArchiveCsv}
+            title="Download all recorded 5-day weekly data (W1–W4, IMP GOLD, Positional, Candles 6/7/8 & Alerts with exact IST times)"
+            className="h-8 px-2.5 rounded border border-emerald-700/70 bg-emerald-950/40 hover:bg-emerald-950/70 text-xs font-medium text-emerald-200 flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Archive className="w-3.5 h-3.5 text-emerald-300" />
+            <span className="hidden lg:inline">5D Archive</span>
+          </button>
+        )}
         <button
           type="button"
           onClick={onExportCsv}
